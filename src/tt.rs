@@ -124,6 +124,7 @@ pub struct TTProbe {
     pub has_move: bool,
     pub depth_frac: i32, // reconstructed fractional depth (16 = 1 ply)
     pub bound: u8,
+    pub generation: u8,
 }
 
 #[repr(C)]
@@ -184,6 +185,11 @@ impl TranspositionTable {
         }
     }
 
+    #[inline]
+    pub fn generation(&self) -> u8 {
+        self.generation
+    }
+
     pub fn new_generation(&mut self) {
         self.generation = (self.generation + 1) & 0x3F;
         if self.generation == 0 {
@@ -237,6 +243,7 @@ impl TranspositionTable {
                         has_move: ((data >> 30) & 1) != 0,
                         depth_frac: depth_q << 2,
                         bound,
+                        generation: ((data >> 41) & 0x3F) as u8,
                     });
                 }
             }
@@ -282,6 +289,7 @@ impl TranspositionTable {
             | (((self.generation as u64) & 0x3F) << 41)
             | (eval_bits << 47);
 
+        let mut final_data = new_data;
         let mut replace_idx = 0usize;
         let mut worst_priority = i32::MAX;
 
@@ -299,10 +307,19 @@ impl TranspositionTable {
             let old_gen = ((old_data >> 41) & 0x3F) as u8;
 
             if (kxd ^ old_data) == key {
-                if bound == BOUND_EXACT
+                let old_is_exact = old_bound == BOUND_EXACT;
+                let can_replace = bound == BOUND_EXACT
                     || old_gen != self.generation
-                    || (depth_q as i32) + 8 >= old_depth_q
-                {
+                    || (!old_is_exact && (depth_q as i32) + 4 >= old_depth_q)
+                    || (depth_q as i32) >= old_depth_q;
+                if can_replace {
+                    // Preserve existing best_move if new update has none or is a fail-low
+                    const MOVE_MASK: u64 = 0x7FFF << 16; // bits 16..31 (from32|to32|cap_cnt|has_mv)
+                    if (best_move.is_none() || bound == BOUND_UPPER)
+                        && ((old_data >> 30) & 1) != 0
+                    {
+                        final_data = (final_data & !MOVE_MASK) | (old_data & MOVE_MASK);
+                    }
                     replace_idx = i;
                 } else {
                     return;
@@ -319,8 +336,8 @@ impl TranspositionTable {
         }
 
         let target = &bucket.entries[replace_idx];
-        target.data.store(new_data, Ordering::Relaxed);
-        target.key_xor_data.store(key ^ new_data, Ordering::Relaxed);
+        target.data.store(final_data, Ordering::Relaxed);
+        target.key_xor_data.store(key ^ final_data, Ordering::Relaxed);
     }
 }
 
@@ -383,6 +400,26 @@ mod tests {
         assert_eq!(hit.eval, 42);
         assert_eq!(hit.depth_frac, 9 * 16);
         assert_eq!(hit.bound, BOUND_EXACT);
+        assert!(hit.has_move);
+        assert_eq!(hit.best_from, 10);
+        assert_eq!(hit.best_to, 14);
+        assert_eq!(hit.generation, tt.generation());
+    }
+
+    #[test]
+    fn tt_store_preserves_best_move_on_none_upper_update() {
+        let tt = TranspositionTable::new_mb(1);
+        let key = 0xDEAD_BEEF_CAFE_F00D;
+        let mv = Move {
+            from: 10,
+            to: 14,
+            captured: 0,
+        };
+        tt.store(key, 120, 30, Some(mv), 8 * 16, BOUND_EXACT);
+        // Fail-low update with no move must not wipe the discovered best move.
+        tt.store(key, -60, EVAL_NONE, None, 8 * 16, BOUND_UPPER);
+        let hit = tt.probe(key).expect("expected TT hit");
+        assert_eq!(hit.bound, BOUND_UPPER);
         assert!(hit.has_move);
         assert_eq!(hit.best_from, 10);
         assert_eq!(hit.best_to, 14);

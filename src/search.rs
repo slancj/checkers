@@ -37,8 +37,10 @@ pub struct Engine {
     pub tb: Tablebase,
     pub egdb: Egdb,
     history: [[i16; 128]; 2],
-    cont_hist: Box<[[i16; 128]; 128]>, // 32 KB L1-resident 1-ply continuation history
-    countermoves: [Option<Move>; 128],
+    // Indexed [stm][prev_qid][qid]: king quiet ids collide between colors, so
+    // the side-to-move dim keeps Black/White king continuations separate.
+    cont_hist: Box<[[[i16; 128]; 128]; 2]>,
+    countermoves: [[Option<Move>; 128]; 2],
 }
 
 impl Engine {
@@ -52,10 +54,18 @@ impl Engine {
                 tb.total_ram_bytes() as f64 / (1024.0 * 1024.0)
             );
         }
-        let egdb = Egdb::open_dir(Path::new("egdb_data"), 6, 64);
-        if egdb.is_open() {
-            eprintln!("info string loaded Cake EGDB 2..={} WDL (64 MB cache)", egdb.max_pieces);
-        }
+        let egdb = if tb.max_pieces >= 6 {
+            Egdb::empty()
+        } else {
+            let db = Egdb::open_dir(Path::new("egdb_data"), 6, 64);
+            if db.is_open() {
+                eprintln!(
+                    "info string loaded Cake EGDB 2..={} WDL (64 MB cache)",
+                    db.max_pieces
+                );
+            }
+            db
+        };
         Self::new_with_dbs(tt_mb, tb, egdb)
     }
 
@@ -69,8 +79,8 @@ impl Engine {
             tb,
             egdb,
             history: [[0; 128]; 2],
-            cont_hist: Box::new([[0; 128]; 128]),
-            countermoves: [None; 128],
+            cont_hist: Box::new([[[0; 128]; 128]; 2]),
+            countermoves: [[None; 128]; 2],
         }
     }
 
@@ -79,25 +89,81 @@ impl Engine {
         self.tb.max_pieces.max(self.egdb.max_pieces)
     }
 
-    #[inline]
     fn probe_wdl_any(&self, board: &Board) -> Option<Wdl> {
-        let pieces = (board.black | board.white).count_ones() as u8;
-        if pieces <= self.tb.max_pieces {
-            self.tb.probe_wdl(board)
-        } else if pieces <= self.egdb.max_pieces {
-            self.egdb.probe_wdl(board)
-        } else {
-            None
+        if board.black == 0 || board.white == 0 {
+            let stm_has = match board.stm {
+                Color::Black => board.black != 0,
+                Color::White => board.white != 0,
+            };
+            return Some(if stm_has { Wdl::Win } else { Wdl::Loss });
         }
+        let pieces = (board.black | board.white).count_ones() as u8;
+        if pieces > self.max_tb_pieces() {
+            return None;
+        }
+        if has_captures(board) {
+            // Capture recursion strictly decreases piece count, so this
+            // terminates. Doing it here (not in Egdb) lets multi-jumps that
+            // drop 6 -> <=4 pieces fall through to the pure-Rust TB instead
+            // of Cake EGDB, which only ships db5/db6.
+            let moves = generate_moves_search(board);
+            let mut best = Wdl::Loss;
+            for &mv in moves.as_slice() {
+                let val = self.probe_wdl_any(&board.make_move(mv))?.neg();
+                if val == Wdl::Win {
+                    return Some(Wdl::Win);
+                }
+                if val == Wdl::Draw {
+                    best = Wdl::Draw;
+                }
+            }
+            return Some(best);
+        }
+        if pieces <= self.tb.max_pieces {
+            self.tb.probe_quiet_wdl(board)
+        } else {
+            self.egdb.probe_quiet_wdl(board)
+        }
+    }
+
+    /// Root helper: if a quiet 6-piece child misses Cake EGDB due to an
+    /// opponent capture threat (`has_opp_captures`), resolve it with a
+    /// single cycle-free 1-ply expansion. `probe_wdl_any` on the resulting
+    /// grandchildren then handles any capture recursion (piece count only
+    /// decreases from there), so this never loops.
+    fn probe_wdl_root_child(&self, board: &Board) -> Option<Wdl> {
+        if let Some(w) = self.probe_wdl_any(board) {
+            return Some(w);
+        }
+        if has_captures(board) {
+            return None;
+        }
+        let moves = generate_moves_search(board);
+        if moves.is_empty() {
+            return Some(Wdl::Loss);
+        }
+        let mut best = Wdl::Loss;
+        for &mv in moves.as_slice() {
+            let val = self.probe_wdl_any(&board.make_move(mv))?.neg();
+            if val == Wdl::Win {
+                return Some(Wdl::Win);
+            }
+            if val == Wdl::Draw {
+                best = Wdl::Draw;
+            }
+        }
+        Some(best)
     }
 
     pub fn new_game(&mut self) {
         self.tt.new_generation();
         self.history = [[0; 128]; 2];
-        for row in self.cont_hist.iter_mut() {
-            row.fill(0);
+        for side in self.cont_hist.iter_mut() {
+            for row in side.iter_mut() {
+                row.fill(0);
+            }
         }
-        self.countermoves = [None; 128];
+        self.countermoves = [[None; 128]; 2];
     }
 
     pub fn search(
@@ -116,9 +182,11 @@ impl Engine {
                 *v >>= 1;
             }
         }
-        for row in self.cont_hist.iter_mut() {
-            for v in row.iter_mut() {
-                *v >>= 1;
+        for side in self.cont_hist.iter_mut() {
+            for row in side.iter_mut() {
+                for v in row.iter_mut() {
+                    *v >>= 1;
+                }
             }
         }
 
@@ -197,7 +265,7 @@ impl Engine {
             let mut best_wdl = Wdl::Loss;
             let mut all_ok = true;
             for &mv in legal.as_slice() {
-                if let Some(child_wdl) = self.probe_wdl_any(&board.make_move(mv)) {
+                if let Some(child_wdl) = self.probe_wdl_root_child(&board.make_move(mv)) {
                     let my_wdl = child_wdl.neg();
                     if (my_wdl as i32) > (best_wdl as i32) {
                         best_wdl = my_wdl;
@@ -388,14 +456,15 @@ struct Searcher<'a> {
     tb_cut_draws: bool,
     root_allowed: Option<&'a [Move]>,
     history: &'a mut [[i16; 128]; 2],
-    cont_hist: &'a mut [[i16; 128]; 128],
-    countermoves: &'a mut [Option<Move>; 128],
+    cont_hist: &'a mut [[[i16; 128]; 128]; 2],
+    countermoves: &'a mut [[Option<Move>; 128]; 2],
     deadline: Instant,
     abort: bool,
     completed_depth: u8,
     nodes: u64,
     root_contempt: i32,
     rep_stack: Vec<u64>,
+    root_rep_idx: usize,
     stack: [StackEntry; MAX_PLY],
     killers: [[Option<Move>; 2]; MAX_PLY],
     pv: [[Move; MAX_PLY]; MAX_PLY],
@@ -413,8 +482,8 @@ impl<'a> Searcher<'a> {
         tb_cut_draws: bool,
         root_allowed: Option<&'a [Move]>,
         history: &'a mut [[i16; 128]; 2],
-        cont_hist: &'a mut [[i16; 128]; 128],
-        countermoves: &'a mut [Option<Move>; 128],
+        cont_hist: &'a mut [[[i16; 128]; 128]; 2],
+        countermoves: &'a mut [[Option<Move>; 128]; 2],
         deadline: Instant,
         rep_stack: Vec<u64>,
         root_contempt: i32,
@@ -424,6 +493,7 @@ impl<'a> Searcher<'a> {
             to: 0,
             captured: 0,
         };
+        let root_rep_idx = rep_stack.len().saturating_sub(1);
         Self {
             tt,
             tb,
@@ -441,6 +511,7 @@ impl<'a> Searcher<'a> {
             nodes: 0,
             root_contempt,
             rep_stack,
+            root_rep_idx,
             stack: [StackEntry::EMPTY; MAX_PLY],
             killers: [[None; 2]; MAX_PLY],
             pv: [[empty_mv; MAX_PLY]; MAX_PLY],
@@ -474,9 +545,20 @@ impl<'a> Searcher<'a> {
         let cur = self.rep_stack[len - 1];
         let lookback = (clock as usize).min(len - 1);
         let start = len - 1 - lookback;
-        for &prev in &self.rep_stack[start..len - 1] {
-            if prev == cur {
-                return true;
+        // Same side-to-move recurs every 2 plies, so step by 2 from len-3.
+        // A match inside the current search tree (>= root_rep_idx) is a
+        // 2-fold draw; a match against pre-root game history needs 2 prior
+        // occurrences (3-fold total) before it counts as a draw.
+        let mut seen = 0u8;
+        for idx in (start..=len - 3).rev().step_by(2) {
+            if self.rep_stack[idx] == cur {
+                if idx >= self.root_rep_idx {
+                    return true;
+                }
+                seen += 1;
+                if seen >= 2 {
+                    return true;
+                }
             }
         }
         false
@@ -495,7 +577,7 @@ impl<'a> Searcher<'a> {
         let qid = quiet_move_id(mv);
         Self::update_hist_entry(&mut self.history[stm as usize][qid], bonus);
         if prev_qid < 128 {
-            Self::update_hist_entry(&mut self.cont_hist[prev_qid][qid], bonus);
+            Self::update_hist_entry(&mut self.cont_hist[stm as usize][prev_qid][qid], bonus);
         }
     }
 
@@ -504,7 +586,7 @@ impl<'a> Searcher<'a> {
         let qid = quiet_move_id(mv);
         let base = self.history[stm as usize][qid] as i32;
         if prev_qid < 128 {
-            base + self.cont_hist[prev_qid][qid] as i32
+            base + self.cont_hist[stm as usize][prev_qid][qid] as i32
         } else {
             base
         }
@@ -532,7 +614,7 @@ impl<'a> Searcher<'a> {
             Color::White => PROMO_WHITE,
         };
         let cm = if prev_qid < 128 {
-            self.countermoves[prev_qid]
+            self.countermoves[board.stm as usize][prev_qid]
         } else {
             None
         };
@@ -669,25 +751,10 @@ impl<'a> Searcher<'a> {
         let excluded = self.stack[ply].excluded;
         let orig_alpha = alpha;
 
-        // 3. Transposition Table probe (skip cutoff during singular exclusion search)
-        let tt_hit = if excluded.is_none() {
-            self.tt.probe(hash)
-        } else {
-            None
-        };
-        if let Some(hit) = &tt_hit {
-            if !is_pv && hit.depth_frac >= depth && board.halfmove_clock < 64 {
-                let tt_score = score_from_tt(hit.score, ply);
-                match hit.bound {
-                    BOUND_EXACT => return tt_score,
-                    BOUND_LOWER if tt_score >= beta => return tt_score,
-                    BOUND_UPPER if tt_score <= alpha => return tt_score,
-                    _ => {}
-                }
-            }
-        }
-
-        // 3b. In-search WDL Tablebase probe (quiet positions only)
+        // TB eligibility must be known before the TT probe: entries stored
+        // on a previous turn (older generation) may contain TB_WIN scores
+        // that are no longer legal cutoffs this turn (e.g. root became a
+        // <=max_tb position *with men*, requiring a capture/promotion first).
         let total_pieces = (board.black | board.white).count_ones() as i32;
         let total_men = ((board.black | board.white) & !board.kings).count_ones() as u8;
         let max_tb = self.tb.max_pieces.max(self.egdb.max_pieces);
@@ -695,6 +762,36 @@ impl<'a> Searcher<'a> {
             && (self.tb_cut_men == 255
                 || (total_pieces as u8) < self.tb_cut_pieces
                 || total_men < self.tb_cut_men);
+
+        // 3. Transposition Table probe (skip cutoff during singular exclusion search)
+        let tt_hit = if excluded.is_none() {
+            self.tt.probe(hash)
+        } else {
+            None
+        };
+        if let Some(hit) = &tt_hit {
+            if !is_pv
+                && hit.depth_frac >= depth
+                && board.halfmove_clock < 60
+                && (self.tb_cut_draws || hit.generation == self.tt.generation())
+            {
+                let tt_score = score_from_tt(hit.score, ply);
+                let stale_tb_score = !can_cut_tb
+                    && (total_pieces as u8) <= max_tb
+                    && tt_score.abs() >= TB_BOUND
+                    && tt_score.abs() < MATE_BOUND;
+                if !stale_tb_score {
+                    match hit.bound {
+                        BOUND_EXACT => return tt_score,
+                        BOUND_LOWER if tt_score >= beta => return tt_score,
+                        BOUND_UPPER if tt_score <= alpha => return tt_score,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 3b. In-search WDL Tablebase probe (quiet positions only)
         if ply > 0 && !in_capture && excluded.is_none() && can_cut_tb {
             let opt_wdl = if (total_pieces as u8) <= self.tb.max_pieces {
                 self.tb.probe_quiet_wdl(board)
@@ -715,7 +812,7 @@ impl<'a> Searcher<'a> {
                         );
                         return sc;
                     }
-                    Wdl::Loss => {
+                    Wdl::Loss if board.halfmove_clock < 60 => {
                         let sc = -TB_WIN + ply as i32;
                         self.tt.store(
                             hash,
@@ -822,9 +919,16 @@ impl<'a> Searcher<'a> {
             if let Some(hit) = &tt_hit {
                 if hit.depth_frac >= pc_depth
                     && hit.bound != BOUND_UPPER
-                    && score_from_tt(hit.score, ply) >= pc_beta
+                    && (self.tb_cut_draws || hit.generation == self.tt.generation())
                 {
-                    return pc_beta;
+                    let tt_score = score_from_tt(hit.score, ply);
+                    let stale_tb_score = !can_cut_tb
+                        && (total_pieces as u8) <= max_tb
+                        && tt_score.abs() >= TB_BOUND
+                        && tt_score.abs() < MATE_BOUND;
+                    if !stale_tb_score && tt_score >= pc_beta {
+                        return pc_beta;
+                    }
                 }
             }
 
@@ -880,7 +984,7 @@ impl<'a> Searcher<'a> {
         let slice = moves.as_mut_slice();
 
         let cm = if prev_qid < 128 {
-            self.countermoves[prev_qid]
+            self.countermoves[board.stm as usize][prev_qid]
         } else {
             None
         };
@@ -893,6 +997,9 @@ impl<'a> Searcher<'a> {
             captured: 0,
         }; 64];
         let mut num_quiets = 0usize;
+        // Count of moves actually searched (excluded/root-filtered/pruned
+        // moves don't count, unlike the raw loop index `i`).
+        let mut searched_moves = 0usize;
 
         for i in 0..len {
             Self::pick_best(slice, &mut scores[..len], i);
@@ -918,11 +1025,11 @@ impl<'a> Searcher<'a> {
                 || cm == Some(mv);
 
             // 9. Late Move Pruning (LMP) & Futility Pruning on late quiet moves
-            if !is_pv && !in_capture && !promotes && !is_killer && i > 0 {
+            if !is_pv && !in_capture && !promotes && !is_killer && searched_moves > 0 {
                 let d = (depth + ONE_PLY - 1) / ONE_PLY;
                 if depth <= 4 * ONE_PLY {
                     let lmp_limit = (3 + (d * d) / if improving { 1 } else { 2 }) as usize;
-                    if i >= lmp_limit {
+                    if searched_moves >= lmp_limit {
                         continue;
                     }
                 }
@@ -974,6 +1081,7 @@ impl<'a> Searcher<'a> {
                                 false,
                             );
                             self.stack[ply].excluded = None;
+                            self.pv_len[ply] = 0;
 
                             if self.abort {
                                 return 0;
@@ -1012,6 +1120,7 @@ impl<'a> Searcher<'a> {
             } else {
                 NO_QUIET_ID
             };
+            searched_moves += 1;
             self.rep_stack.push(child_hash);
 
             let score = if best_move.is_none() {
@@ -1028,14 +1137,17 @@ impl<'a> Searcher<'a> {
             } else {
                 // 11. Gentle Fractional Late Move Reductions (LMR)
                 let lmr_start = if is_pv { 3 } else { 2 };
-                let reduction = if i >= lmr_start
+                // searched_moves already includes the current move, so
+                // (searched_moves - 1) is the 0-based index the old `i` gave.
+                let reduction = if searched_moves > lmr_start
                     && depth >= 3 * ONE_PLY
                     && !in_capture
                     && !promotes
                     && !is_killer
                 {
-                    let mut r =
-                        ONE_PLY / 2 + (depth / 6).min(ONE_PLY) + ((i as i32) * 2).min(ONE_PLY);
+                    let mut r = ONE_PLY / 2
+                        + (depth / 6).min(ONE_PLY)
+                        + (((searched_moves - 1) as i32) * 2).min(ONE_PLY);
                     if is_pv {
                         r -= ONE_PLY;
                     }
@@ -1115,7 +1227,7 @@ impl<'a> Searcher<'a> {
                                 self.killers[ply][0] = Some(mv);
                             }
                             if prev_qid < 128 {
-                                self.countermoves[prev_qid] = Some(mv);
+                                self.countermoves[board.stm as usize][prev_qid] = Some(mv);
                             }
                             let d = (depth / ONE_PLY).max(1);
                             let bonus = (16 * d * d).min(1_600);
@@ -1141,7 +1253,7 @@ impl<'a> Searcher<'a> {
         }
 
         // Store in TT (skip during singular exclusion or high halfmove_clock)
-        if !self.abort && excluded.is_none() && board.halfmove_clock < 64 && best_score > -INF {
+        if !self.abort && excluded.is_none() && board.halfmove_clock < 60 && best_score > -INF {
             let bound = if best_score <= orig_alpha {
                 BOUND_UPPER
             } else if best_score >= beta {
@@ -1186,6 +1298,46 @@ mod tests {
         let res = eng.search(&b, &hist, 150, false, true);
         assert!(res.best_move.is_some());
         assert!(res.score > 50);
+    }
+
+    #[test]
+    fn repetition_needs_threefold_preroot_but_twofold_in_tree() {
+        let mut eng = Engine::new_no_tb(4);
+        // Game history ends at root R (index 4); H occurred twice before it.
+        let root = 900u64;
+        let h = 4242u64;
+        let history = vec![h, 11, h, 33, root];
+        let mut s = Searcher::new(
+            &eng.tt,
+            &eng.tb,
+            &eng.egdb,
+            6,
+            255,
+            true,
+            None,
+            &mut eng.history,
+            &mut eng.cont_hist,
+            &mut eng.countermoves,
+            Instant::now() + Duration::from_secs(5),
+            history,
+            0,
+        );
+        // Return to H after 4 plies: H seen twice pre-root + current = 3-fold.
+        s.rep_stack.extend([1, 2, 3, h]);
+        assert!(s.is_repetition(40));
+
+        // Fresh searcher whose pre-root history has H only once: returning
+        // to H is merely the 2nd occurrence, not a draw.
+        s.rep_stack = vec![h, 11, 22, 33, root];
+        s.root_rep_idx = s.rep_stack.len() - 1;
+        s.rep_stack.extend([1, 2, 3, h]);
+        assert!(!s.is_repetition(40));
+
+        // Returning to the root position inside the tree is a 2-fold draw.
+        s.rep_stack = vec![99, 88, 77, 66, root];
+        s.root_rep_idx = s.rep_stack.len() - 1;
+        s.rep_stack.extend([1, 2, 3, root]);
+        assert!(s.is_repetition(40));
     }
 
     #[test]

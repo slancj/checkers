@@ -31,8 +31,10 @@ impl MoveList {
     #[inline]
     pub fn push(&mut self, mv: Move) {
         debug_assert!(self.len < self.moves.len());
-        self.moves[self.len] = mv;
-        self.len += 1;
+        if self.len < self.moves.len() {
+            self.moves[self.len] = mv;
+            self.len += 1;
+        }
     }
 
     #[inline]

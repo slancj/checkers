@@ -90,7 +90,7 @@ impl Egdb {
             };
             return Some(if stm_has { Wdl::Win } else { Wdl::Loss });
         }
-        if Self::has_opp_captures(board) {
+        if has_captures(board) || Self::has_opp_captures(board) {
             return None;
         }
 

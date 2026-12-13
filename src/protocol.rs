@@ -36,9 +36,14 @@ pub fn apply_position_cmd(args: &str) -> Result<(Board, Vec<u64>), String> {
 
 pub fn run_uci_loop() {
     let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
 
-    let mut engine = Engine::new(256);
+    // Engine (TT allocation + TB/EGDB load) is built lazily on `isready`
+    // (per SPEC.md the bot finishes loading before `readyok`), or on the
+    // first `newgame`/`go` if a harness skips `isready`. This keeps the
+    // `uci` handshake instant even with large tablebases on disk.
+    // Stdout is locked per-command only, never held across `search()`
+    // (which prints `info ...` lines via `println!`).
+    let mut engine: Option<Engine> = None;
     let mut board = Board::new();
     let mut history = vec![compute_hash(&board)];
 
@@ -56,17 +61,24 @@ pub fn run_uci_loop() {
 
         match cmd {
             "uci" => {
-                let _ = writeln!(stdout, "id name CheckersBot");
-                let _ = writeln!(stdout, "id author FromScratch");
-                let _ = writeln!(stdout, "uciok");
-                let _ = stdout.flush();
+                let mut out = io::stdout().lock();
+                let _ = writeln!(out, "id name CheckersBot");
+                let _ = writeln!(out, "id author FromScratch");
+                let _ = writeln!(out, "uciok");
+                let _ = out.flush();
             }
             "isready" => {
-                let _ = writeln!(stdout, "readyok");
-                let _ = stdout.flush();
+                if engine.is_none() {
+                    engine = Some(Engine::new(256));
+                }
+                let mut out = io::stdout().lock();
+                let _ = writeln!(out, "readyok");
+                let _ = out.flush();
             }
-            "newgame" => {
-                engine.new_game();
+            "newgame" | "ucinewgame" => {
+                engine
+                    .get_or_insert_with(|| Engine::new(256))
+                    .new_game();
                 board = Board::new();
                 history.clear();
                 history.push(compute_hash(&board));
@@ -91,18 +103,22 @@ pub fn run_uci_loop() {
                     }
                 }
 
-                let res = engine.search(&board, &history, movetime_ms, true, false);
+                let res = engine
+                    .get_or_insert_with(|| Engine::new(256))
+                    .search(&board, &history, movetime_ms, true, false);
+                let mut out = io::stdout().lock();
                 if let Some(mv) = res.best_move {
                     let pdn = move_to_pdn(&board, mv);
-                    let _ = writeln!(stdout, "bestmove {pdn}");
+                    let _ = writeln!(out, "bestmove {pdn}");
                 } else {
-                    let _ = writeln!(stdout, "bestmove 0000");
+                    let _ = writeln!(out, "bestmove 0000");
                 }
-                let _ = stdout.flush();
+                let _ = out.flush();
             }
             "d" => {
-                let _ = write!(stdout, "{board}");
-                let _ = stdout.flush();
+                let mut out = io::stdout().lock();
+                let _ = write!(out, "{board}");
+                let _ = out.flush();
             }
             "quit" => break,
             other => {
