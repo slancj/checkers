@@ -1,4 +1,5 @@
 mod board;
+mod egdb;
 mod hce;
 mod movegen;
 mod protocol;

@@ -1,6 +1,8 @@
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::board::{Board, Color, PROMO_BLACK, PROMO_WHITE};
+use crate::egdb::Egdb;
 use crate::hce;
 use crate::movegen::{
     generate_moves_search, has_any_quiet_move, has_captures, move_to_pdn, quiet_move_id, Move,
@@ -33,6 +35,7 @@ pub struct SearchResult {
 pub struct Engine {
     pub tt: TranspositionTable,
     pub tb: Tablebase,
+    pub egdb: Egdb,
     history: [[i16; 128]; 2],
     cont_hist: Box<[[i16; 128]; 128]>, // 32 KB L1-resident 1-ply continuation history
     countermoves: [Option<Move>; 128],
@@ -49,20 +52,42 @@ impl Engine {
                 tb.total_ram_bytes() as f64 / (1024.0 * 1024.0)
             );
         }
-        Self::new_with_tb(tt_mb, tb)
+        let egdb = Egdb::open_dir(Path::new("egdb_data"), 6, 64);
+        if egdb.is_open() {
+            eprintln!("info string loaded Cake EGDB 2..={} WDL (64 MB cache)", egdb.max_pieces);
+        }
+        Self::new_with_dbs(tt_mb, tb, egdb)
     }
 
     pub fn new_no_tb(tt_mb: usize) -> Self {
-        Self::new_with_tb(tt_mb, Tablebase::empty())
+        Self::new_with_dbs(tt_mb, Tablebase::empty(), Egdb::empty())
     }
 
-    pub fn new_with_tb(tt_mb: usize, tb: Tablebase) -> Self {
+    pub fn new_with_dbs(tt_mb: usize, tb: Tablebase, egdb: Egdb) -> Self {
         Self {
             tt: TranspositionTable::new_mb(tt_mb),
             tb,
+            egdb,
             history: [[0; 128]; 2],
             cont_hist: Box::new([[0; 128]; 128]),
             countermoves: [None; 128],
+        }
+    }
+
+    #[inline]
+    fn max_tb_pieces(&self) -> u8 {
+        self.tb.max_pieces.max(self.egdb.max_pieces)
+    }
+
+    #[inline]
+    fn probe_wdl_any(&self, board: &Board) -> Option<Wdl> {
+        let pieces = (board.black | board.white).count_ones() as u8;
+        if pieces <= self.tb.max_pieces {
+            self.tb.probe_wdl(board)
+        } else if pieces <= self.egdb.max_pieces {
+            self.egdb.probe_wdl(board)
+        } else {
+            None
         }
     }
 
@@ -132,16 +157,16 @@ impl Engine {
         let pieces_u8 = pieces as u8;
         let men_u8 = ((board.black | board.white) & !board.kings).count_ones() as u8;
         let mut root_allowed_vec: Option<Vec<Move>> = None;
-        let mut tb_cut_pieces = self.tb.max_pieces;
+        let mut tb_cut_pieces = self.max_tb_pieces();
         let mut tb_cut_men = 255u8;
         let mut tb_cut_draws = true;
 
         // Root Tablebase Logic:
         // (A) All-kings <= max_dtc_pieces (e.g. 2K vs 1K, 3K vs 2K): DTC is exact distance to capture/mate -> play in <1ms!
-        // (B) Any <= max_pieces position (with men, 6-piece, or Draw): filter root moves to best WDL,
+        // (B) Any <= max_tb_pieces position (with men, 6-piece, or Draw): filter root moves to best WDL,
         //     and require a capture or promotion (total_pieces < root_pieces || total_men < root_men)
         //     for TB_WIN/TB_LOSS cutoffs inside search so we never shuffle on DTC promotion threats!
-        if pieces_u8 <= self.tb.max_pieces {
+        if pieces_u8 <= self.max_tb_pieces() {
             if men_u8 == 0 && pieces_u8 <= self.tb.max_dtc_pieces {
                 if let Some(root_wdl) = self.tb.probe_wdl(board) {
                     if root_wdl == Wdl::Win || root_wdl == Wdl::Loss {
@@ -172,7 +197,7 @@ impl Engine {
             let mut best_wdl = Wdl::Loss;
             let mut all_ok = true;
             for &mv in legal.as_slice() {
-                if let Some(child_wdl) = self.tb.probe_wdl(&board.make_move(mv)) {
+                if let Some(child_wdl) = self.probe_wdl_any(&board.make_move(mv)) {
                     let my_wdl = child_wdl.neg();
                     if (my_wdl as i32) > (best_wdl as i32) {
                         best_wdl = my_wdl;
@@ -221,6 +246,7 @@ impl Engine {
         let mut searcher = Searcher::new(
             &self.tt,
             &self.tb,
+            &self.egdb,
             tb_cut_pieces,
             tb_cut_men,
             tb_cut_draws,
@@ -356,6 +382,7 @@ impl StackEntry {
 struct Searcher<'a> {
     tt: &'a TranspositionTable,
     tb: &'a Tablebase,
+    egdb: &'a Egdb,
     tb_cut_pieces: u8,
     tb_cut_men: u8,
     tb_cut_draws: bool,
@@ -380,6 +407,7 @@ impl<'a> Searcher<'a> {
     fn new(
         tt: &'a TranspositionTable,
         tb: &'a Tablebase,
+        egdb: &'a Egdb,
         tb_cut_pieces: u8,
         tb_cut_men: u8,
         tb_cut_draws: bool,
@@ -399,6 +427,7 @@ impl<'a> Searcher<'a> {
         Self {
             tt,
             tb,
+            egdb,
             tb_cut_pieces,
             tb_cut_men,
             tb_cut_draws,
@@ -661,12 +690,18 @@ impl<'a> Searcher<'a> {
         // 3b. In-search WDL Tablebase probe (quiet positions only)
         let total_pieces = (board.black | board.white).count_ones() as i32;
         let total_men = ((board.black | board.white) & !board.kings).count_ones() as u8;
-        let can_cut_tb = (total_pieces as u8) <= self.tb.max_pieces
+        let max_tb = self.tb.max_pieces.max(self.egdb.max_pieces);
+        let can_cut_tb = (total_pieces as u8) <= max_tb
             && (self.tb_cut_men == 255
                 || (total_pieces as u8) < self.tb_cut_pieces
                 || total_men < self.tb_cut_men);
         if ply > 0 && !in_capture && excluded.is_none() && can_cut_tb {
-            if let Some(wdl) = self.tb.probe_quiet_wdl(board) {
+            let opt_wdl = if (total_pieces as u8) <= self.tb.max_pieces {
+                self.tb.probe_quiet_wdl(board)
+            } else {
+                self.egdb.probe_quiet_wdl(board)
+            };
+            if let Some(wdl) = opt_wdl {
                 match wdl {
                     Wdl::Win if board.halfmove_clock < 60 => {
                         let sc = TB_WIN - ply as i32;
