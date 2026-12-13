@@ -19,6 +19,8 @@
 - **Benchmarks vs `SimpleCheckers 1.15` (100 games @ 100ms/move, 3-ply paired openings):**
   - Gen 0 HCE (no TB): **46 W – 45 D – 9 L** (**68.5%**, **+135.0 Elo**)
   - Gen 0 HCE + 5-piece WDL/DTC TB: **59 W – 35 D – 6 L** (**76.5%**, **+205.0 Elo**)
+  - Gen 0 HCE + 6-piece Cake EGDB (pre-audit): **54 W – 36 D – 10 L** (**72.0%**, **+164.1 Elo**)
+  - Gen 0 HCE + 6-piece Cake EGDB + 8-bug audit fix (stale-TT cutoffs, `Wdl::Loss` 40-move rule, root TB multi-jump filtering, 2-fold vs 3-fold repetition, singular/LMP `searched_moves`, per-color king history, TT move preservation, protocol locking): **60 W – 35 D – 5 L** (**77.5%**, **+214.8 Elo**, LLR +6.56) — `egtb6` generator paused via SIGSTOP during the match to keep CPUs free.
 
 ## Next Steps
 1. **Finish & Benchmark 6-Piece TB (on `scrawnyboi`):**
