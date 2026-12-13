@@ -34,7 +34,7 @@ pub fn apply_position_cmd(args: &str) -> Result<(Board, Vec<u64>), String> {
     Ok((board, history))
 }
 
-pub fn run_uci_loop() {
+pub fn run_uci_loop(threads: usize) {
     let stdin = io::stdin();
 
     // Engine (TT allocation + TB/EGDB load) is built lazily on `isready`
@@ -43,6 +43,7 @@ pub fn run_uci_loop() {
     // `uci` handshake instant even with large tablebases on disk.
     // Stdout is locked per-command only, never held across `search()`
     // (which prints `info ...` lines via `println!`).
+    let mut threads = threads.clamp(1, 64);
     let mut engine: Option<Engine> = None;
     let mut board = Board::new();
     let mut history = vec![compute_hash(&board)];
@@ -64,20 +65,36 @@ pub fn run_uci_loop() {
                 let mut out = io::stdout().lock();
                 let _ = writeln!(out, "id name CheckersBot");
                 let _ = writeln!(out, "id author FromScratch");
+                let _ = writeln!(out, "option name Threads type spin default {threads} min 1 max 64");
                 let _ = writeln!(out, "uciok");
                 let _ = out.flush();
             }
             "isready" => {
                 if engine.is_none() {
-                    engine = Some(Engine::new(256));
+                    engine = Some(Engine::new_with_threads(256, threads));
                 }
                 let mut out = io::stdout().lock();
                 let _ = writeln!(out, "readyok");
                 let _ = out.flush();
             }
+            "setoption" => {
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                if toks.len() >= 4
+                    && toks[0].eq_ignore_ascii_case("name")
+                    && toks[1].eq_ignore_ascii_case("threads")
+                    && toks[2].eq_ignore_ascii_case("value")
+                {
+                    if let Ok(n) = toks[3].parse::<usize>() {
+                        threads = n.clamp(1, 64);
+                        if let Some(eng) = &mut engine {
+                            eng.set_threads(threads);
+                        }
+                    }
+                }
+            }
             "newgame" | "ucinewgame" => {
                 engine
-                    .get_or_insert_with(|| Engine::new(256))
+                    .get_or_insert_with(|| Engine::new_with_threads(256, threads))
                     .new_game();
                 board = Board::new();
                 history.clear();
@@ -104,7 +121,7 @@ pub fn run_uci_loop() {
                 }
 
                 let res = engine
-                    .get_or_insert_with(|| Engine::new(256))
+                    .get_or_insert_with(|| Engine::new_with_threads(256, threads))
                     .search(&board, &history, movetime_ms, true, false);
                 let mut out = io::stdout().lock();
                 if let Some(mv) = res.best_move {
@@ -129,10 +146,10 @@ pub fn run_uci_loop() {
 }
 
 /// Interactive terminal Checkers (Human = Black, Bot = White)
-pub fn run_interactive_play() {
+pub fn run_interactive_play(threads: usize) {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
-    let mut engine = Engine::new(256);
+    let mut engine = Engine::new_with_threads(256, threads);
     let mut board = Board::new();
     let mut history = vec![compute_hash(&board)];
 

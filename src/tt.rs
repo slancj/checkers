@@ -81,8 +81,8 @@ pub fn compute_hash(board: &Board) -> u64 {
 /// Fast incremental Zobrist update for applying `mv` to `board`
 #[inline]
 pub fn next_hash(mut h: u64, board: &Board, mv: Move) -> u64 {
-    let from_mask = 1u64 << mv.from;
-    let to_mask = 1u64 << mv.to;
+    let from_mask = 1u64 << mv.from();
+    let to_mask = 1u64 << mv.to();
     let was_king = (board.kings & from_mask) != 0;
     let promo_mask = match board.stm {
         Color::Black => PROMO_BLACK,
@@ -95,10 +95,10 @@ pub fn next_hash(mut h: u64, board: &Board, mv: Move) -> u64 {
         Color::White => (2, 3, 0, 1),
     };
 
-    h ^= ZOBRIST.pieces[if was_king { king_idx } else { man_idx }][bit_to_sq32(mv.from)];
-    h ^= ZOBRIST.pieces[if now_king { king_idx } else { man_idx }][bit_to_sq32(mv.to)];
+    h ^= ZOBRIST.pieces[if was_king { king_idx } else { man_idx }][bit_to_sq32(mv.from())];
+    h ^= ZOBRIST.pieces[if now_king { king_idx } else { man_idx }][bit_to_sq32(mv.to())];
 
-    let mut cap = mv.captured;
+    let mut cap = mv.captured();
     while cap != 0 {
         let bit = cap.trailing_zeros() as u8;
         cap &= cap - 1;
@@ -112,6 +112,54 @@ pub fn next_hash(mut h: u64, board: &Board, mv: Move) -> u64 {
     }
 
     h ^ ZOBRIST.stm
+}
+
+/// Men-only Zobrist hash (for Static Eval Correction History)
+pub fn compute_men_hash(board: &Board) -> u64 {
+    let mut h = 0u64;
+    let mut m = board.black & !board.kings;
+    while m != 0 {
+        let bit = m.trailing_zeros() as u8;
+        m &= m - 1;
+        h ^= ZOBRIST.pieces[0][bit_to_sq32(bit)];
+    }
+    let mut m = board.white & !board.kings;
+    while m != 0 {
+        let bit = m.trailing_zeros() as u8;
+        m &= m - 1;
+        h ^= ZOBRIST.pieces[2][bit_to_sq32(bit)];
+    }
+    h
+}
+
+/// Fast incremental men-only Zobrist update
+#[inline]
+pub fn next_men_hash(mut h: u64, board: &Board, mv: Move) -> u64 {
+    let from = mv.from();
+    let to = mv.to();
+    let from_mask = 1u64 << from;
+    let to_mask = 1u64 << to;
+    let was_king = (board.kings & from_mask) != 0;
+    let (man_idx, opp_man_idx, promo_mask) = match board.stm {
+        Color::Black => (0, 2, PROMO_BLACK),
+        Color::White => (2, 0, PROMO_WHITE),
+    };
+
+    if !was_king {
+        h ^= ZOBRIST.pieces[man_idx][bit_to_sq32(from)];
+        if (to_mask & promo_mask) == 0 {
+            h ^= ZOBRIST.pieces[man_idx][bit_to_sq32(to)];
+        }
+    }
+
+    let mut cap_men = mv.captured() & !board.kings;
+    while cap_men != 0 {
+        let bit = cap_men.trailing_zeros() as u8;
+        cap_men &= cap_men - 1;
+        h ^= ZOBRIST.pieces[opp_man_idx][bit_to_sq32(bit)];
+    }
+
+    h
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -267,9 +315,9 @@ impl TranspositionTable {
         let (has_mv, from32, to32, cap_cnt) = match best_move {
             Some(m) => (
                 1u64,
-                (bit_to_sq32(m.from) as u64) & 0x1F,
-                (bit_to_sq32(m.to) as u64) & 0x1F,
-                (m.captured.count_ones() as u64) & 0x0F,
+                (bit_to_sq32(m.from()) as u64) & 0x1F,
+                (bit_to_sq32(m.to()) as u64) & 0x1F,
+                (m.captured().count_ones() as u64) & 0x0F,
             ),
             None => (0u64, 0u64, 0u64, 0u64),
         };
@@ -347,8 +395,9 @@ mod tests {
     use crate::board::pdn_to_bit;
     use crate::movegen::generate_moves;
 
-    fn verify_incremental(board: &Board, hash: u64, depth: u8) {
+    fn verify_incremental(board: &Board, hash: u64, men_hash: u64, depth: u8) {
         assert_eq!(hash, compute_hash(board));
+        assert_eq!(men_hash, compute_men_hash(board));
         if depth == 0 {
             return;
         }
@@ -356,14 +405,15 @@ mod tests {
         for &mv in moves.as_slice() {
             let next = board.make_move(mv);
             let nh = next_hash(hash, board, mv);
-            verify_incremental(&next, nh, depth - 1);
+            let nmh = next_men_hash(men_hash, board, mv);
+            verify_incremental(&next, nh, nmh, depth - 1);
         }
     }
 
     #[test]
-    fn incremental_zobrist_matches_full_recompute() {
+    fn incremental_zobrist_and_men_hash_match_full_recompute() {
         let b = Board::new();
-        verify_incremental(&b, compute_hash(&b), 5);
+        verify_incremental(&b, compute_hash(&b), compute_men_hash(&b), 5);
     }
 
     #[test]
@@ -379,9 +429,11 @@ mod tests {
             halfmove_clock: 0,
         };
         let h = compute_hash(&b);
+        let mh = compute_men_hash(&b);
         for &mv in generate_moves(&b).as_slice() {
             let next = b.make_move(mv);
             assert_eq!(next_hash(h, &b, mv), compute_hash(&next));
+            assert_eq!(next_men_hash(mh, &b, mv), compute_men_hash(&next));
         }
     }
 
@@ -389,11 +441,7 @@ mod tests {
     fn tt_store_probe_roundtrip() {
         let tt = TranspositionTable::new_mb(1);
         let key = 0x1234_5678_9ABC_DEF0;
-        let mv = Move {
-            from: 10,
-            to: 14,
-            captured: 0,
-        };
+        let mv = Move::new(10, 14, 0);
         tt.store(key, -125, 42, Some(mv), 9 * 16, BOUND_EXACT);
         let hit = tt.probe(key).expect("expected TT hit");
         assert_eq!(hit.score, -125);
@@ -410,11 +458,7 @@ mod tests {
     fn tt_store_preserves_best_move_on_none_upper_update() {
         let tt = TranspositionTable::new_mb(1);
         let key = 0xDEAD_BEEF_CAFE_F00D;
-        let mv = Move {
-            from: 10,
-            to: 14,
-            captured: 0,
-        };
+        let mv = Move::new(10, 14, 0);
         tt.store(key, 120, 30, Some(mv), 8 * 16, BOUND_EXACT);
         // Fail-low update with no move must not wipe the discovered best move.
         tt.store(key, -60, EVAL_NONE, None, 8 * 16, BOUND_UPPER);

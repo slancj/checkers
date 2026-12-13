@@ -48,10 +48,16 @@ fn run_perft() {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    let threads_flag: Option<usize> = args
+        .iter()
+        .position(|a| a == "--threads")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok());
+
     if args.iter().any(|a| a == "--perft") {
         run_perft();
     } else if args.iter().any(|a| a == "--play") {
-        protocol::run_interactive_play();
+        protocol::run_interactive_play(threads_flag.unwrap_or(1));
     } else if let Some(pos) = args.iter().position(|a| a == "--gen-tb") {
         let max_pieces: u8 = args
             .get(pos + 1)
@@ -63,16 +69,11 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .and_then(|s| s.parse().ok())
             .unwrap_or_else(|| max_pieces.min(5));
-        let threads: usize = args
-            .iter()
-            .position(|a| a == "--threads")
-            .and_then(|i| args.get(i + 1))
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-            });
+        let threads: usize = threads_flag.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        });
         let dir = args
             .iter()
             .position(|a| a == "--tb-dir")
@@ -90,6 +91,6 @@ fn main() {
             .unwrap_or_else(tb::default_tb_dir);
         tb::verify_tablebase(&dir);
     } else {
-        protocol::run_uci_loop();
+        protocol::run_uci_loop(threads_flag.unwrap_or(1));
     }
 }

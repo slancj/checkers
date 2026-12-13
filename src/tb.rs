@@ -953,8 +953,8 @@ fn init_slice_pass0(
                     let mut any_promo_win = false;
                     let mut all_promo_loss = true;
                     for &mv in moves.as_slice() {
-                        let is_king = (board.kings & (1u64 << mv.from)) != 0;
-                        let promotes = !is_king && ((1u64 << mv.to) & PROMO_BLACK) != 0;
+                        let is_king = (board.kings & (1u64 << mv.from())) != 0;
+                        let promotes = !is_king && ((1u64 << mv.to()) & PROMO_BLACK) != 0;
                         if promotes {
                             let next = board.make_move(mv);
                             let opp_wdl = tb
@@ -1058,8 +1058,8 @@ fn propagate_one_pass(
                     let mut max_lose_dtc = 0u8;
 
                     for &mv in moves.as_slice() {
-                        let is_king = (board.kings & (1u64 << mv.from)) != 0;
-                        let promotes = !is_king && ((1u64 << mv.to) & PROMO_BLACK) != 0;
+                        let is_king = (board.kings & (1u64 << mv.from())) != 0;
+                        let promotes = !is_king && ((1u64 << mv.to()) & PROMO_BLACK) != 0;
                         let next_board = board.make_move(mv);
 
                         if promotes {
@@ -1418,8 +1418,8 @@ pub fn pick_tb_dtc_move(tb: &Tablebase, board: &Board, moves: &[Move]) -> Move {
         let next = board.make_move(mv);
         let my_wdl = tb.probe_wdl(&next).unwrap_or(Wdl::Draw).neg();
         let child_dtc = tb.probe_dtc(&next).unwrap_or(100) as i32;
-        let is_king = (board.kings & (1u64 << mv.from)) != 0;
-        let resets_clock = if mv.captured != 0 || !is_king { 1 } else { 0 };
+        let is_king = (board.kings & (1u64 << mv.from())) != 0;
+        let resets_clock = if mv.is_capture() || !is_king { 1 } else { 0 };
 
         let key = match my_wdl {
             Wdl::Win => 10_000 - child_dtc * 4 + resets_clock,

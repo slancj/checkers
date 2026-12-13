@@ -1,17 +1,51 @@
+use std::mem::MaybeUninit;
+
 use crate::board::{
     bit_to_pdn, bit_to_sq32, pdn_to_bit, Board, Color, PROMO_BLACK, PROMO_WHITE, VALID_MASK,
 };
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct Move {
-    pub from: u8,
-    pub to: u8,
-    pub captured: u64, // bitmask of captured enemy squares (0 if quiet)
+/// 8-byte packed move: bits 0..6 from, 6..12 to, 12..47 captured bitmask
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct Move(pub u64);
+
+impl Move {
+    pub const NULL: Self = Self(0);
+
+    #[inline]
+    pub const fn new(from: u8, to: u8, captured: u64) -> Self {
+        Self((from as u64) | ((to as u64) << 6) | (captured << 12))
+    }
+
+    #[inline]
+    pub const fn from(self) -> u8 {
+        (self.0 & 0x3F) as u8
+    }
+
+    #[inline]
+    pub const fn to(self) -> u8 {
+        ((self.0 >> 6) & 0x3F) as u8
+    }
+
+    #[inline]
+    pub const fn captured(self) -> u64 {
+        self.0 >> 12
+    }
+
+    #[inline]
+    pub const fn is_capture(self) -> bool {
+        (self.0 >> 12) != 0
+    }
+
+    #[inline]
+    pub const fn is_null(self) -> bool {
+        self.0 == 0
+    }
 }
 
-#[derive(Clone, Debug)]
+/// Zero-init-overhead stack move list (`MaybeUninit` skips per-node memset)
 pub struct MoveList {
-    moves: [Move; 128],
+    moves: [MaybeUninit<Move>; 128],
     len: usize,
 }
 
@@ -19,32 +53,30 @@ impl MoveList {
     #[inline]
     pub fn new() -> Self {
         Self {
-            moves: [Move {
-                from: 0,
-                to: 0,
-                captured: 0,
-            }; 128],
+            moves: [MaybeUninit::uninit(); 128],
             len: 0,
         }
     }
 
     #[inline]
     pub fn push(&mut self, mv: Move) {
-        debug_assert!(self.len < self.moves.len());
-        if self.len < self.moves.len() {
-            self.moves[self.len] = mv;
+        debug_assert!(self.len < 128);
+        if self.len < 128 {
+            self.moves[self.len].write(mv);
             self.len += 1;
         }
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[Move] {
-        &self.moves[..self.len]
+        unsafe { std::slice::from_raw_parts(self.moves.as_ptr() as *const Move, self.len) }
     }
 
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [Move] {
-        &mut self.moves[..self.len]
+        unsafe {
+            std::slice::from_raw_parts_mut(self.moves.as_mut_ptr() as *mut Move, self.len)
+        }
     }
 
     #[inline]
@@ -117,44 +149,28 @@ pub fn generate_moves(board: &Board) -> MoveList {
     while dl != 0 {
         let to = dl.trailing_zeros() as u8;
         dl &= dl - 1;
-        list.push(Move {
-            from: to - 4,
-            to,
-            captured: 0,
-        });
+        list.push(Move::new(to - 4, to, 0));
     }
 
     let mut dr = (down_movers << 5) & empty;
     while dr != 0 {
         let to = dr.trailing_zeros() as u8;
         dr &= dr - 1;
-        list.push(Move {
-            from: to - 5,
-            to,
-            captured: 0,
-        });
+        list.push(Move::new(to - 5, to, 0));
     }
 
     let mut ur = (up_movers >> 4) & empty;
     while ur != 0 {
         let to = ur.trailing_zeros() as u8;
         ur &= ur - 1;
-        list.push(Move {
-            from: to + 4,
-            to,
-            captured: 0,
-        });
+        list.push(Move::new(to + 4, to, 0));
     }
 
     let mut ul = (up_movers >> 5) & empty;
     while ul != 0 {
         let to = ul.trailing_zeros() as u8;
         ul &= ul - 1;
-        list.push(Move {
-            from: to + 5,
-            to,
-            captured: 0,
-        });
+        list.push(Move::new(to + 5, to, 0));
     }
 
     list
@@ -212,19 +228,21 @@ pub fn has_any_quiet_move(board: &Board) -> bool {
 #[inline]
 pub fn generate_moves_search(board: &Board) -> MoveList {
     let mut list = generate_moves(board);
-    if list.len > 1 && list.moves[0].captured != 0 {
+    if list.len > 1 && list.as_slice()[0].is_capture() {
+        let len = list.len;
+        let slice = list.as_mut_slice();
         let mut write = 1usize;
-        for read in 1..list.len {
-            let cand = list.moves[read];
+        for read in 1..len {
+            let cand = slice[read];
             let mut dup = false;
             for j in 0..write {
-                if list.moves[j] == cand {
+                if slice[j] == cand {
                     dup = true;
                     break;
                 }
             }
             if !dup {
-                list.moves[write] = cand;
+                slice[write] = cand;
                 write += 1;
             }
         }
@@ -236,9 +254,9 @@ pub fn generate_moves_search(board: &Board) -> MoveList {
 /// Maps any quiet move to a unique L1-cache-friendly ID in `0..128` (`32 squares x 4 dirs`)
 #[inline]
 pub fn quiet_move_id(mv: Move) -> usize {
-    debug_assert_eq!(mv.captured, 0);
-    let from32 = bit_to_sq32(mv.from);
-    let dir = match (mv.to as i8) - (mv.from as i8) {
+    debug_assert_eq!(mv.captured(), 0);
+    let from32 = bit_to_sq32(mv.from());
+    let dir = match (mv.to() as i8) - (mv.from() as i8) {
         4 => 0,
         5 => 1,
         -4 => 2,
@@ -280,11 +298,7 @@ fn recurse_captures(
 
             // Promotion immediately ends the turn
             if !is_king && (land & promo_mask) != 0 {
-                out.push(Move {
-                    from: origin,
-                    to: next_sq,
-                    captured: next_cap,
-                });
+                out.push(Move::new(origin, next_sq, next_cap));
             } else {
                 recurse_captures(
                     origin,
@@ -302,33 +316,29 @@ fn recurse_captures(
     }
 
     if !found_next && cap_so_far != 0 {
-        out.push(Move {
-            from: origin,
-            to: cur,
-            captured: cap_so_far,
-        });
+        out.push(Move::new(origin, cur, cap_so_far));
     }
 }
 
 impl Board {
     #[inline]
     pub fn make_move(&self, mv: Move) -> Board {
-        let from_mask = 1u64 << mv.from;
-        let to_mask = 1u64 << mv.to;
+        let from_mask = 1u64 << mv.from();
+        let to_mask = 1u64 << mv.to();
         let is_king = (self.kings & from_mask) != 0;
 
         let (mut black, mut white) = match self.stm {
             Color::Black => (
                 (self.black & !from_mask) | to_mask,
-                self.white & !mv.captured,
+                self.white & !mv.captured(),
             ),
             Color::White => (
-                self.black & !mv.captured,
+                self.black & !mv.captured(),
                 (self.white & !from_mask) | to_mask,
             ),
         };
 
-        let mut kings = self.kings & !from_mask & !mv.captured;
+        let mut kings = self.kings & !from_mask & !mv.captured();
         let promo_mask = match self.stm {
             Color::Black => PROMO_BLACK,
             Color::White => PROMO_WHITE,
@@ -338,7 +348,7 @@ impl Board {
         }
 
         // 40-move clock resets on any capture or any regular man move
-        let halfmove_clock = if mv.captured != 0 || !is_king {
+        let halfmove_clock = if mv.is_capture() || !is_king {
             0
         } else {
             self.halfmove_clock.saturating_add(1)
@@ -359,22 +369,22 @@ impl Board {
 
 /// Format a legal move into SPEC.md PDN (`11-15`, `15x22`, `11x18x25`)
 pub fn move_to_pdn(board: &Board, mv: Move) -> String {
-    if mv.captured == 0 {
-        return format!("{}-{}", bit_to_pdn(mv.from), bit_to_pdn(mv.to));
+    if !mv.is_capture() {
+        return format!("{}-{}", bit_to_pdn(mv.from()), bit_to_pdn(mv.to()));
     }
 
     let (own, opp, promo_mask) = match board.stm {
         Color::Black => (board.black, board.white, PROMO_BLACK),
         Color::White => (board.white, board.black, PROMO_WHITE),
     };
-    let is_king = (board.kings & (1u64 << mv.from)) != 0;
-    let empty = (VALID_MASK & !(own | opp)) | (1u64 << mv.from);
+    let is_king = (board.kings & (1u64 << mv.from())) != 0;
+    let empty = (VALID_MASK & !(own | opp)) | (1u64 << mv.from());
 
-    let mut path = vec![mv.from];
+    let mut path = vec![mv.from()];
     let found = find_capture_path(
-        mv.from,
-        mv.to,
-        mv.captured,
+        mv.from(),
+        mv.to(),
+        mv.captured(),
         is_king,
         0,
         opp,
@@ -464,7 +474,7 @@ pub fn parse_pdn(board: &Board, s: &str) -> Option<Move> {
             .as_slice()
             .iter()
             .copied()
-            .find(|m| m.captured == 0 && m.from == from && m.to == to);
+            .find(|m| !m.is_capture() && m.from() == from && m.to() == to);
     }
 
     if s.contains('x') {
@@ -520,11 +530,7 @@ pub fn parse_pdn(board: &Board, s: &str) -> Option<Move> {
             // Promotion ends turn immediately: no more jumps allowed after this step
             if !is_king && (land_mask & promo_mask) != 0 {
                 return if idx + 1 == steps.len() - 1 {
-                    Some(Move {
-                        from,
-                        to: cur,
-                        captured,
-                    })
+                    Some(Move::new(from, cur, captured))
                 } else {
                     None
                 };
@@ -546,11 +552,7 @@ pub fn parse_pdn(board: &Board, s: &str) -> Option<Move> {
             return None;
         }
 
-        return Some(Move {
-            from,
-            to: cur,
-            captured,
-        });
+        return Some(Move::new(from, cur, captured));
     }
 
     None
@@ -578,6 +580,19 @@ mod tests {
 
     fn mask_of(pdns: &[u8]) -> u64 {
         pdns.iter().fold(0u64, |acc, &p| acc | (1u64 << pdn_to_bit(p)))
+    }
+
+    #[test]
+    fn move_packing_roundtrip_and_size() {
+        assert_eq!(std::mem::size_of::<Move>(), 8);
+        let cap = mask_of(&[15, 23, 22, 14]);
+        let mv = Move::new(pdn_to_bit(10), pdn_to_bit(32), cap);
+        assert_eq!(mv.from(), pdn_to_bit(10));
+        assert_eq!(mv.to(), pdn_to_bit(32));
+        assert_eq!(mv.captured(), cap);
+        assert!(mv.is_capture());
+        assert!(!mv.is_null());
+        assert!(Move::NULL.is_null());
     }
 
     #[test]
@@ -648,9 +663,9 @@ mod tests {
         // Both clockwise (10x19x26x17x10) and counter-clockwise (10x17x26x19x10) are valid
         assert_eq!(moves.len(), 2);
         for &mv in moves.as_slice() {
-            assert_eq!(mv.from, pdn_to_bit(10));
-            assert_eq!(mv.to, pdn_to_bit(10));
-            assert_eq!(mv.captured.count_ones(), 4);
+            assert_eq!(mv.from(), pdn_to_bit(10));
+            assert_eq!(mv.to(), pdn_to_bit(10));
+            assert_eq!(mv.captured().count_ones(), 4);
             let next = b.make_move(mv);
             assert_eq!(next.black, mask_of(&[10]));
             assert_eq!(next.kings, mask_of(&[10]));
