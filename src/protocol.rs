@@ -1,0 +1,210 @@
+use std::io::{self, BufRead, Write};
+use std::time::Instant;
+
+use crate::board::{Board, Color};
+use crate::movegen::{generate_moves, move_to_pdn, parse_pdn};
+use crate::search::Engine;
+use crate::tt::compute_hash;
+
+fn is_threefold(history: &[u64], cur: u64) -> bool {
+    history.iter().filter(|&&k| k == cur).count() >= 3
+}
+
+/// Apply `position startpos [moves ...]` and return updated (board, Zobrist history)
+pub fn apply_position_cmd(args: &str) -> Result<(Board, Vec<u64>), String> {
+    let mut tokens = args.split_whitespace();
+    let mut board = match tokens.next() {
+        Some("startpos") => Board::new(),
+        other => return Err(format!("unsupported position target: {other:?}")),
+    };
+    let mut history = vec![compute_hash(&board)];
+
+    if let Some(tok) = tokens.next() {
+        if tok != "moves" {
+            return Err(format!("expected 'moves', got '{tok}'"));
+        }
+        for mv_str in tokens {
+            let mv = parse_pdn(&board, mv_str)
+                .ok_or_else(|| format!("illegal move '{mv_str}' in position"))?;
+            board = board.make_move(mv);
+            history.push(compute_hash(&board));
+        }
+    }
+
+    Ok((board, history))
+}
+
+pub fn run_uci_loop() {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+
+    let mut engine = Engine::new(256);
+    let mut board = Board::new();
+    let mut history = vec![compute_hash(&board)];
+
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        let (cmd, rest) = match line.split_once(char::is_whitespace) {
+            Some((c, r)) => (c, r.trim()),
+            None => (line, ""),
+        };
+
+        match cmd {
+            "uci" => {
+                let _ = writeln!(stdout, "id name CheckersBot");
+                let _ = writeln!(stdout, "id author FromScratch");
+                let _ = writeln!(stdout, "uciok");
+                let _ = stdout.flush();
+            }
+            "isready" => {
+                let _ = writeln!(stdout, "readyok");
+                let _ = stdout.flush();
+            }
+            "newgame" => {
+                engine.new_game();
+                board = Board::new();
+                history.clear();
+                history.push(compute_hash(&board));
+            }
+            "position" => match apply_position_cmd(rest) {
+                Ok((b, h)) => {
+                    board = b;
+                    history = h;
+                }
+                Err(e) => eprintln!("info string position error: {e}"),
+            },
+            "go" => {
+                let mut movetime_ms: u64 = 2000;
+                let mut it = rest.split_whitespace();
+                while let Some(tok) = it.next() {
+                    if tok == "movetime" {
+                        if let Some(ms_str) = it.next() {
+                            if let Ok(ms) = ms_str.parse::<u64>() {
+                                movetime_ms = ms;
+                            }
+                        }
+                    }
+                }
+
+                let res = engine.search(&board, &history, movetime_ms, true, false);
+                if let Some(mv) = res.best_move {
+                    let pdn = move_to_pdn(&board, mv);
+                    let _ = writeln!(stdout, "bestmove {pdn}");
+                } else {
+                    let _ = writeln!(stdout, "bestmove 0000");
+                }
+                let _ = stdout.flush();
+            }
+            "d" => {
+                let _ = write!(stdout, "{board}");
+                let _ = stdout.flush();
+            }
+            "quit" => break,
+            other => {
+                eprintln!("info string unknown command: {other}");
+            }
+        }
+    }
+}
+
+/// Interactive terminal Checkers (Human = Black, Bot = White)
+pub fn run_interactive_play() {
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    let mut engine = Engine::new(256);
+    let mut board = Board::new();
+    let mut history = vec![compute_hash(&board)];
+
+    println!("Interactive Checkers (You = Black 'b', Bot = White 'w'). Type 'quit' to exit.\n");
+
+    loop {
+        println!("{board}");
+        let moves = generate_moves(&board);
+        if moves.is_empty() {
+            println!(
+                "Game Over: {:?} wins (opponent has no legal moves)!",
+                board.stm.opp()
+            );
+            break;
+        }
+        if board.halfmove_clock >= 80 {
+            println!("Game Over: Draw by 40-move rule!");
+            break;
+        }
+        if is_threefold(&history, compute_hash(&board)) {
+            println!("Game Over: Draw by 3-fold repetition!");
+            break;
+        }
+
+        if board.stm == Color::Black {
+            let legal_pdns: Vec<String> = moves
+                .as_slice()
+                .iter()
+                .map(|&m| move_to_pdn(&board, m))
+                .collect();
+            println!("Legal moves: {}", legal_pdns.join(", "));
+            print!("Your move> ");
+            let _ = io::stdout().flush();
+
+            let Some(Ok(input)) = lines.next() else {
+                break;
+            };
+            let input = input.trim();
+            if input.eq_ignore_ascii_case("quit") {
+                break;
+            }
+            if let Some(mv) = parse_pdn(&board, input) {
+                board = board.make_move(mv);
+                history.push(compute_hash(&board));
+            } else {
+                println!("Invalid move '{input}', try again.\n");
+            }
+        } else {
+            let t0 = Instant::now();
+            let res = engine.search(&board, &history, 1500, false, false);
+            let mv = res.best_move.expect("checked non-empty");
+            let pdn = move_to_pdn(&board, mv);
+            println!(
+                "Bot plays: {pdn}  [depth {}, score {:+}, {} nodes, {:.2}s]\n",
+                res.depth,
+                res.score,
+                res.nodes,
+                t0.elapsed().as_secs_f64()
+            );
+            board = board.make_move(mv);
+            history.push(compute_hash(&board));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_startpos_and_moves_replay() {
+        let (b, h) = apply_position_cmd("startpos moves 11-15 23-19 8-11 22-17").unwrap();
+        assert_eq!(b.stm, Color::Black);
+        assert_eq!(h.len(), 5);
+        assert!(!is_threefold(&h, compute_hash(&b)));
+    }
+
+    #[test]
+    fn rejects_illegal_move_in_position() {
+        let res = apply_position_cmd("startpos moves 11-20");
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn detects_threefold_repetition() {
+        let b = Board::new();
+        let k = compute_hash(&b);
+        assert!(!is_threefold(&[k, k], k));
+        assert!(is_threefold(&[k, k, k], k));
+    }
+}

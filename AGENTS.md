@@ -1,0 +1,1 @@
+Build and verify everything with `cargo test` and `cargo build --release`, strictly preserving the exact rules, PDN move syntax, `2.0s` clock safety, and Mini-UCI CLI protocol in [SPEC.md](./SPEC.md) as well as the 35-bit bitboard and NNUE design in [ARCHITECTURE.md](./ARCHITECTURE.md).

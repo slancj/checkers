@@ -1,0 +1,390 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::board::{bit_to_sq32, sq32_to_bit, Board, Color, PROMO_BLACK, PROMO_WHITE};
+use crate::movegen::Move;
+
+pub const BOUND_EXACT: u8 = 1;
+pub const BOUND_LOWER: u8 = 2;
+pub const BOUND_UPPER: u8 = 3;
+pub const EVAL_NONE: i16 = i16::MIN;
+
+// Compile-time deterministic Zobrist keys via splitmix64
+const fn splitmix64(mut x: u64) -> (u64, u64) {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x, z ^ (z >> 31))
+}
+
+struct ZobristKeys {
+    pieces: [[u64; 32]; 4], // 0: B man, 1: B king, 2: W man, 3: W king
+    stm: u64,
+}
+
+const ZOBRIST: ZobristKeys = {
+    let mut state = 0xD1B5_4A32_D192_ED03u64;
+    let mut pieces = [[0u64; 32]; 4];
+    let mut p = 0;
+    while p < 4 {
+        let mut sq = 0;
+        while sq < 32 {
+            let (next_state, val) = splitmix64(state);
+            state = next_state;
+            pieces[p][sq] = val;
+            sq += 1;
+        }
+        p += 1;
+    }
+    let (_, stm) = splitmix64(state);
+    ZobristKeys { pieces, stm }
+};
+
+/// Full Zobrist hash of a board state
+pub fn compute_hash(board: &Board) -> u64 {
+    let mut h = 0u64;
+
+    let mut m = board.black & !board.kings;
+    while m != 0 {
+        let bit = m.trailing_zeros() as u8;
+        m &= m - 1;
+        h ^= ZOBRIST.pieces[0][bit_to_sq32(bit)];
+    }
+
+    let mut k = board.black & board.kings;
+    while k != 0 {
+        let bit = k.trailing_zeros() as u8;
+        k &= k - 1;
+        h ^= ZOBRIST.pieces[1][bit_to_sq32(bit)];
+    }
+
+    let mut m = board.white & !board.kings;
+    while m != 0 {
+        let bit = m.trailing_zeros() as u8;
+        m &= m - 1;
+        h ^= ZOBRIST.pieces[2][bit_to_sq32(bit)];
+    }
+
+    let mut k = board.white & board.kings;
+    while k != 0 {
+        let bit = k.trailing_zeros() as u8;
+        k &= k - 1;
+        h ^= ZOBRIST.pieces[3][bit_to_sq32(bit)];
+    }
+
+    if board.stm == Color::White {
+        h ^= ZOBRIST.stm;
+    }
+    h
+}
+
+/// Fast incremental Zobrist update for applying `mv` to `board`
+#[inline]
+pub fn next_hash(mut h: u64, board: &Board, mv: Move) -> u64 {
+    let from_mask = 1u64 << mv.from;
+    let to_mask = 1u64 << mv.to;
+    let was_king = (board.kings & from_mask) != 0;
+    let promo_mask = match board.stm {
+        Color::Black => PROMO_BLACK,
+        Color::White => PROMO_WHITE,
+    };
+    let now_king = was_king || (to_mask & promo_mask) != 0;
+
+    let (man_idx, king_idx, opp_man_idx, opp_king_idx) = match board.stm {
+        Color::Black => (0, 1, 2, 3),
+        Color::White => (2, 3, 0, 1),
+    };
+
+    h ^= ZOBRIST.pieces[if was_king { king_idx } else { man_idx }][bit_to_sq32(mv.from)];
+    h ^= ZOBRIST.pieces[if now_king { king_idx } else { man_idx }][bit_to_sq32(mv.to)];
+
+    let mut cap = mv.captured;
+    while cap != 0 {
+        let bit = cap.trailing_zeros() as u8;
+        cap &= cap - 1;
+        let cap_is_king = (board.kings & (1u64 << bit)) != 0;
+        let idx = if cap_is_king {
+            opp_king_idx
+        } else {
+            opp_man_idx
+        };
+        h ^= ZOBRIST.pieces[idx][bit_to_sq32(bit)];
+    }
+
+    h ^ ZOBRIST.stm
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct TTProbe {
+    pub score: i32,
+    pub eval: i16,
+    pub best_from: u8, // internal 35-bit index
+    pub best_to: u8,   // internal 35-bit index
+    pub cap_count: u8,
+    pub has_move: bool,
+    pub depth_frac: i32, // reconstructed fractional depth (16 = 1 ply)
+    pub bound: u8,
+}
+
+#[repr(C)]
+struct TTEntry {
+    key_xor_data: AtomicU64,
+    data: AtomicU64,
+}
+
+#[repr(C, align(64))]
+struct TTBucket {
+    entries: [TTEntry; 4],
+}
+
+pub struct TranspositionTable {
+    buckets: Vec<TTBucket>,
+    mask: usize,
+    generation: u8, // 6-bit age in 1..=63
+}
+
+impl TranspositionTable {
+    pub fn new_mb(mb: usize) -> Self {
+        let bytes = mb.max(1) * 1024 * 1024;
+        let raw_buckets = (bytes / std::mem::size_of::<TTBucket>()).max(1024);
+        let num_buckets = if raw_buckets.is_power_of_two() {
+            raw_buckets
+        } else {
+            (raw_buckets.next_power_of_two() >> 1).max(1024)
+        };
+
+        let mut buckets = Vec::with_capacity(num_buckets);
+        for _ in 0..num_buckets {
+            buckets.push(TTBucket {
+                entries: [
+                    TTEntry {
+                        key_xor_data: AtomicU64::new(0),
+                        data: AtomicU64::new(0),
+                    },
+                    TTEntry {
+                        key_xor_data: AtomicU64::new(0),
+                        data: AtomicU64::new(0),
+                    },
+                    TTEntry {
+                        key_xor_data: AtomicU64::new(0),
+                        data: AtomicU64::new(0),
+                    },
+                    TTEntry {
+                        key_xor_data: AtomicU64::new(0),
+                        data: AtomicU64::new(0),
+                    },
+                ],
+            });
+        }
+
+        Self {
+            buckets,
+            mask: num_buckets - 1,
+            generation: 1,
+        }
+    }
+
+    pub fn new_generation(&mut self) {
+        self.generation = (self.generation + 1) & 0x3F;
+        if self.generation == 0 {
+            self.clear();
+            self.generation = 1;
+        }
+    }
+
+    pub fn clear(&self) {
+        for b in &self.buckets {
+            for e in &b.entries {
+                e.key_xor_data.store(0, Ordering::Relaxed);
+                e.data.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Issue a hardware cache prefetch for the TT bucket of `key` before `make_move`
+    #[inline]
+    pub fn prefetch(&self, key: u64) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let ptr = self.buckets.as_ptr().add((key as usize) & self.mask) as *const i8;
+            std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = key;
+        }
+    }
+
+    #[inline]
+    pub fn probe(&self, key: u64) -> Option<TTProbe> {
+        let bucket = &self.buckets[(key as usize) & self.mask];
+        for e in &bucket.entries {
+            let kxd = e.key_xor_data.load(Ordering::Relaxed);
+            let data = e.data.load(Ordering::Relaxed);
+            if (kxd ^ data) == key {
+                let bound = ((data >> 39) & 3) as u8;
+                if bound != 0 {
+                    let from32 = ((data >> 16) & 0x1F) as u8;
+                    let to32 = ((data >> 21) & 0x1F) as u8;
+                    let depth_q = ((data >> 31) & 0xFF) as i32;
+                    let eval = ((data >> 47) & 0xFFFF) as u16 as i16;
+                    return Some(TTProbe {
+                        score: (data & 0xFFFF) as u16 as i16 as i32,
+                        eval,
+                        best_from: sq32_to_bit(from32),
+                        best_to: sq32_to_bit(to32),
+                        cap_count: ((data >> 26) & 0x0F) as u8,
+                        has_move: ((data >> 30) & 1) != 0,
+                        depth_frac: depth_q << 2,
+                        bound,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn store(
+        &self,
+        key: u64,
+        score: i32,
+        static_eval: i16,
+        best_move: Option<Move>,
+        depth_frac: i32,
+        bound: u8,
+    ) {
+        let bucket = &self.buckets[(key as usize) & self.mask];
+        let clamped_score = score.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16 as u16 as u64;
+        let (has_mv, from32, to32, cap_cnt) = match best_move {
+            Some(m) => (
+                1u64,
+                (bit_to_sq32(m.from) as u64) & 0x1F,
+                (bit_to_sq32(m.to) as u64) & 0x1F,
+                (m.captured.count_ones() as u64) & 0x0F,
+            ),
+            None => (0u64, 0u64, 0u64, 0u64),
+        };
+        let depth_q = ((depth_frac.max(0) >> 2).min(255)) as u64;
+        let eval_bits = (static_eval as u16) as u64;
+
+        // Exact 63-bit packing (zero overlaps):
+        // 0..16 score | 16..21 from32 | 21..26 to32 | 26..30 cap_cnt | 30 has_mv
+        // 31..39 depth_q | 39..41 bound | 41..47 gen | 47..63 eval
+        let new_data = clamped_score
+            | (from32 << 16)
+            | (to32 << 21)
+            | (cap_cnt << 26)
+            | (has_mv << 30)
+            | (depth_q << 31)
+            | (((bound as u64) & 3) << 39)
+            | (((self.generation as u64) & 0x3F) << 41)
+            | (eval_bits << 47);
+
+        let mut replace_idx = 0usize;
+        let mut worst_priority = i32::MAX;
+
+        for (i, e) in bucket.entries.iter().enumerate() {
+            let kxd = e.key_xor_data.load(Ordering::Relaxed);
+            let old_data = e.data.load(Ordering::Relaxed);
+            let old_bound = ((old_data >> 39) & 3) as u8;
+
+            if old_bound == 0 {
+                replace_idx = i;
+                break;
+            }
+
+            let old_depth_q = ((old_data >> 31) & 0xFF) as i32;
+            let old_gen = ((old_data >> 41) & 0x3F) as u8;
+
+            if (kxd ^ old_data) == key {
+                if bound == BOUND_EXACT
+                    || old_gen != self.generation
+                    || (depth_q as i32) + 8 >= old_depth_q
+                {
+                    replace_idx = i;
+                } else {
+                    return;
+                }
+                break;
+            }
+
+            let age = (self.generation.wrapping_sub(old_gen) & 0x3F) as i32;
+            let priority = old_depth_q - age * 16;
+            if priority < worst_priority {
+                worst_priority = priority;
+                replace_idx = i;
+            }
+        }
+
+        let target = &bucket.entries[replace_idx];
+        target.data.store(new_data, Ordering::Relaxed);
+        target.key_xor_data.store(key ^ new_data, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::pdn_to_bit;
+    use crate::movegen::generate_moves;
+
+    fn verify_incremental(board: &Board, hash: u64, depth: u8) {
+        assert_eq!(hash, compute_hash(board));
+        if depth == 0 {
+            return;
+        }
+        let moves = generate_moves(board);
+        for &mv in moves.as_slice() {
+            let next = board.make_move(mv);
+            let nh = next_hash(hash, board, mv);
+            verify_incremental(&next, nh, depth - 1);
+        }
+    }
+
+    #[test]
+    fn incremental_zobrist_matches_full_recompute() {
+        let b = Board::new();
+        verify_incremental(&b, compute_hash(&b), 5);
+    }
+
+    #[test]
+    fn incremental_zobrist_handles_king_diamond_loop() {
+        let mask_of = |pdns: &[u8]| -> u64 {
+            pdns.iter().fold(0u64, |acc, &p| acc | (1u64 << pdn_to_bit(p)))
+        };
+        let b = Board {
+            black: mask_of(&[10]),
+            white: mask_of(&[15, 23, 22, 14]),
+            kings: mask_of(&[10]),
+            stm: Color::Black,
+            halfmove_clock: 0,
+        };
+        let h = compute_hash(&b);
+        for &mv in generate_moves(&b).as_slice() {
+            let next = b.make_move(mv);
+            assert_eq!(next_hash(h, &b, mv), compute_hash(&next));
+        }
+    }
+
+    #[test]
+    fn tt_store_probe_roundtrip() {
+        let tt = TranspositionTable::new_mb(1);
+        let key = 0x1234_5678_9ABC_DEF0;
+        let mv = Move {
+            from: 10,
+            to: 14,
+            captured: 0,
+        };
+        tt.store(key, -125, 42, Some(mv), 9 * 16, BOUND_EXACT);
+        let hit = tt.probe(key).expect("expected TT hit");
+        assert_eq!(hit.score, -125);
+        assert_eq!(hit.eval, 42);
+        assert_eq!(hit.depth_frac, 9 * 16);
+        assert_eq!(hit.bound, BOUND_EXACT);
+        assert!(hit.has_move);
+        assert_eq!(hit.best_from, 10);
+        assert_eq!(hit.best_to, 14);
+    }
+}
