@@ -25,3 +25,4 @@ Perft speed: 64M nps (pre-upgrade) → 102M nps (packed Move + MaybeUninit MoveL
 <!-- rows appended by bench_simplech.sh below -->
 | Date | Commit | Match | Games | Movetime | Seed | W | D | L | Score % | Elo | LLR | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-13 | 2d4dc18 | vs SimpleCheckers 1.15 | 100 | 100ms | 42 | 76 | 22 | 2 | 87.0% | +330.2 | +13.34 | auto (bench_simplech.sh) |
