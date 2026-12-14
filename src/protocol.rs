@@ -1,10 +1,41 @@
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::board::{Board, Color};
 use crate::movegen::{generate_moves, move_to_pdn, parse_pdn};
+use crate::nnue::Network;
 use crate::search::Engine;
 use crate::tt::compute_hash;
+
+/// Which evaluator the engine should use.
+#[derive(Clone)]
+pub enum EvalMode {
+    /// Embedded NNUE if compiled in, otherwise HCE.
+    Auto,
+    /// Force Gen-0 HCE (ignore any NNUE).
+    Hce,
+    /// Load NNUE weights from a file.
+    File(PathBuf),
+}
+
+pub fn apply_eval_mode(eng: &mut Engine, mode: &EvalMode) {
+    match mode {
+        EvalMode::Auto => {}
+        EvalMode::Hce => eng.set_network(None),
+        EvalMode::File(p) => match Network::load_file(p) {
+            Ok(net) => eng.set_network(Some(Arc::from(net))),
+            Err(e) => eprintln!("info string failed to load NNUE {}: {e}", p.display()),
+        },
+    }
+}
+
+fn make_engine(threads: usize, mode: &EvalMode) -> Engine {
+    let mut eng = Engine::new_with_threads(256, threads);
+    apply_eval_mode(&mut eng, mode);
+    eng
+}
 
 fn is_threefold(history: &[u64], cur: u64) -> bool {
     history.iter().filter(|&&k| k == cur).count() >= 3
@@ -34,7 +65,7 @@ pub fn apply_position_cmd(args: &str) -> Result<(Board, Vec<u64>), String> {
     Ok((board, history))
 }
 
-pub fn run_uci_loop(threads: usize) {
+pub fn run_uci_loop(threads: usize, eval_mode: EvalMode) {
     let stdin = io::stdin();
 
     // Engine (TT allocation + TB/EGDB load) is built lazily on `isready`
@@ -66,12 +97,13 @@ pub fn run_uci_loop(threads: usize) {
                 let _ = writeln!(out, "id name CheckersBot");
                 let _ = writeln!(out, "id author FromScratch");
                 let _ = writeln!(out, "option name Threads type spin default {threads} min 1 max 64");
+                let _ = writeln!(out, "option name EvalFile type string default embedded");
                 let _ = writeln!(out, "uciok");
                 let _ = out.flush();
             }
             "isready" => {
                 if engine.is_none() {
-                    engine = Some(Engine::new_with_threads(256, threads));
+                    engine = Some(make_engine(threads, &eval_mode));
                 }
                 let mut out = io::stdout().lock();
                 let _ = writeln!(out, "readyok");
@@ -90,11 +122,28 @@ pub fn run_uci_loop(threads: usize) {
                             eng.set_threads(threads);
                         }
                     }
+                } else if toks.len() >= 4
+                    && toks[0].eq_ignore_ascii_case("name")
+                    && toks[1].eq_ignore_ascii_case("evalfile")
+                    && toks[2].eq_ignore_ascii_case("value")
+                {
+                    let val = toks[3];
+                    if val.eq_ignore_ascii_case("hce") || val.eq_ignore_ascii_case("none") {
+                        if let Some(eng) = &mut engine {
+                            eng.set_network(None);
+                        }
+                    } else if !val.eq_ignore_ascii_case("embedded") {
+                        apply_eval_mode(
+                            engine
+                                .get_or_insert_with(|| make_engine(threads, &eval_mode)),
+                            &EvalMode::File(PathBuf::from(val)),
+                        );
+                    }
                 }
             }
             "newgame" | "ucinewgame" => {
                 engine
-                    .get_or_insert_with(|| Engine::new_with_threads(256, threads))
+                    .get_or_insert_with(|| make_engine(threads, &eval_mode))
                     .new_game();
                 board = Board::new();
                 history.clear();
@@ -121,7 +170,7 @@ pub fn run_uci_loop(threads: usize) {
                 }
 
                 let res = engine
-                    .get_or_insert_with(|| Engine::new_with_threads(256, threads))
+                    .get_or_insert_with(|| make_engine(threads, &eval_mode))
                     .search(&board, &history, movetime_ms, true, false);
                 let mut out = io::stdout().lock();
                 if let Some(mv) = res.best_move {
@@ -146,10 +195,10 @@ pub fn run_uci_loop(threads: usize) {
 }
 
 /// Interactive terminal Checkers (Human = Black, Bot = White)
-pub fn run_interactive_play(threads: usize) {
+pub fn run_interactive_play(threads: usize, eval_mode: EvalMode) {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
-    let mut engine = Engine::new_with_threads(256, threads);
+    let mut engine = make_engine(threads, &eval_mode);
     let mut board = Board::new();
     let mut history = vec![compute_hash(&board)];
 

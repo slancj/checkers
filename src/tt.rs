@@ -238,12 +238,15 @@ impl TranspositionTable {
         self.generation
     }
 
-    pub fn new_generation(&mut self) {
+    /// Advance TT generation (1..=63). Returns `true` if wrap-around triggered a full table clear.
+    pub fn new_generation(&mut self) -> bool {
         self.generation = (self.generation + 1) & 0x3F;
         if self.generation == 0 {
             self.clear();
             self.generation = 1;
+            return true;
         }
+        false
     }
 
     pub fn clear(&self) {

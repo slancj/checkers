@@ -69,6 +69,7 @@ rsync -az --delete \
     --exclude '__pycache__/' \
     --exclude '*.pyc' \
     --exclude 'data/' \
+    --exclude 'nets/' \
     --exclude 'tb/' \
     --exclude 'egdb_data/' \
     "$REPO_ROOT/" "$REMOTE_HOST:$REMOTE_DIR/"

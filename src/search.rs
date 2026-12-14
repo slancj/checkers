@@ -1,12 +1,14 @@
 use std::mem::MaybeUninit;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::board::{Board, Color, PROMO_BLACK, PROMO_WHITE};
 use crate::egdb::Egdb;
 use crate::hce;
+use crate::nnue::{Accumulator, Network};
 use crate::movegen::{
     generate_moves_search, has_any_quiet_move, has_captures, move_to_pdn, quiet_move_id, Move,
     MoveList,
@@ -20,8 +22,8 @@ use crate::tt::{
 pub const INF: i32 = 30_000;
 pub const MATE: i32 = 20_000;
 pub const TB_WIN: i32 = 12_000;
-const MATE_BOUND: i32 = MATE - 200;
-const TB_BOUND: i32 = TB_WIN - 200;
+pub const MATE_BOUND: i32 = MATE - 200;
+pub const TB_BOUND: i32 = TB_WIN - 200;
 const ONE_PLY: i32 = 16;
 const MAX_PLY: usize = 96;
 const MAX_EXTENSIONS: u8 = 16;
@@ -136,10 +138,15 @@ impl WorkerTables {
 
 pub struct Engine {
     pub tt: TranspositionTable,
-    pub tb: Tablebase,
-    pub egdb: Egdb,
+    pub tb: Arc<Tablebase>,
+    pub egdb: Arc<Egdb>,
+    pub net: Option<Arc<Network>>,
     threads: usize,
     workers: Vec<WorkerTables>,
+    /// Bitmask of TT generations that ran in TB-draw swindle mode (`tb_cut_draws == false`).
+    /// Entries stored in those generations overrode TB draws with HCE scores, so later
+    /// normal-TB searches must not trust `<= max_tb` scores from those generations.
+    swindle_gens: u64,
 }
 
 impl Engine {
@@ -169,7 +176,11 @@ impl Engine {
             }
             db
         };
-        Self::new_with_dbs(tt_mb, tb, egdb, threads)
+        let net = Network::load_embedded().map(Arc::from);
+        if net.is_some() {
+            eprintln!("info string loaded embedded NNUE net");
+        }
+        Self::new_shared(tt_mb, Arc::new(tb), Arc::new(egdb), net, threads)
     }
 
     pub fn new_no_tb(tt_mb: usize) -> Self {
@@ -177,14 +188,41 @@ impl Engine {
     }
 
     pub fn new_with_dbs(tt_mb: usize, tb: Tablebase, egdb: Egdb, threads: usize) -> Self {
+        Self::new_shared(tt_mb, Arc::new(tb), Arc::new(egdb), None, threads)
+    }
+
+    /// Shared-ownership constructor (one TB/net in RAM shared by datagen workers).
+    pub fn new_shared(
+        tt_mb: usize,
+        tb: Arc<Tablebase>,
+        egdb: Arc<Egdb>,
+        net: Option<Arc<Network>>,
+        threads: usize,
+    ) -> Self {
         let threads = threads.clamp(1, 64);
         let workers = (0..threads).map(|_| WorkerTables::new()).collect();
         Self {
             tt: TranspositionTable::new_mb(tt_mb),
             tb,
             egdb,
+            net,
             threads,
             workers,
+            swindle_gens: 0,
+        }
+    }
+
+    pub fn set_network(&mut self, net: Option<Arc<Network>>) {
+        self.net = net;
+    }
+
+    /// Static evaluation with the active evaluator (NNUE if loaded, else Gen-0 HCE).
+    #[inline]
+    pub fn eval_static(&self, board: &Board) -> i32 {
+        if let Some(net) = &self.net {
+            net.evaluate_board(board)
+        } else {
+            hce::evaluate(board)
         }
     }
 
@@ -260,7 +298,9 @@ impl Engine {
     }
 
     pub fn new_game(&mut self) {
-        self.tt.new_generation();
+        if self.tt.new_generation() {
+            self.swindle_gens = 0;
+        }
         for w in &mut self.workers {
             w.clear();
         }
@@ -274,7 +314,31 @@ impl Engine {
         emit_info: bool,
         fast_forced: bool,
     ) -> SearchResult {
-        self.tt.new_generation();
+        self.search_impl(board, history_hashes, movetime_ms, emit_info, fast_forced, u64::MAX)
+    }
+
+    /// Fixed-node search for self-play datagen (single-threaded engines, no wall-clock limit).
+    pub fn search_fixed_nodes(
+        &mut self,
+        board: &Board,
+        history_hashes: &[u64],
+        node_limit: u64,
+    ) -> SearchResult {
+        self.search_impl(board, history_hashes, 3600_000, false, true, node_limit)
+    }
+
+    fn search_impl(
+        &mut self,
+        board: &Board,
+        history_hashes: &[u64],
+        movetime_ms: u64,
+        emit_info: bool,
+        fast_forced: bool,
+        node_limit: u64,
+    ) -> SearchResult {
+        if self.tt.new_generation() {
+            self.swindle_gens = 0;
+        }
         for w in &mut self.workers {
             w.decay();
         }
@@ -308,7 +372,11 @@ impl Engine {
 
         let margin = (effective_ms / 10).clamp(12, 50);
         let budget = effective_ms.saturating_sub(margin).max(10);
-        let deadline = start + Duration::from_millis(budget);
+        let deadline = if node_limit != u64::MAX {
+            start + Duration::from_secs(3600)
+        } else {
+            start + Duration::from_millis(budget)
+        };
 
         let pieces = (board.black | board.white).count_ones() as i32;
         let pieces_u8 = pieces as u8;
@@ -380,7 +448,15 @@ impl Engine {
             }
         }
 
-        let static_root = hce::evaluate(board);
+        // Swindle-mode searches may store HCE scores for drawn TB positions in the TT;
+        // remember this generation so later normal-TB searches can reject those entries
+        // without clearing the whole table.
+        if !tb_cut_draws {
+            self.swindle_gens |= 1u64 << self.tt.generation();
+        }
+        let swindle_gens = self.swindle_gens;
+
+        let static_root = self.eval_static(board);
         let root_contempt = if static_root < -40 {
             0
         } else if pieces >= 6 {
@@ -401,8 +477,9 @@ impl Engine {
             .map_or(legal.as_slice()[0], |v| v[0]);
 
         let tt = &self.tt;
-        let tb = &self.tb;
-        let egdb = &self.egdb;
+        let tb: &Tablebase = &self.tb;
+        let egdb: &Egdb = &self.egdb;
+        let net: Option<&Network> = self.net.as_deref();
         let root_allowed = root_allowed_vec.as_deref();
         let stop = AtomicBool::new(false);
         let shared_nodes = AtomicU64::new(0);
@@ -425,6 +502,9 @@ impl Engine {
                         tb_cut_pieces,
                         tb_cut_men,
                         tb_cut_draws,
+                        swindle_gens,
+                        net,
+                        node_limit,
                         root_allowed,
                         h_tables,
                         deadline,
@@ -455,6 +535,9 @@ impl Engine {
                 tb_cut_pieces,
                 tb_cut_men,
                 tb_cut_draws,
+                swindle_gens,
+                net,
+                node_limit,
                 root_allowed,
                 main_tables,
                 deadline,
@@ -496,6 +579,9 @@ fn run_iterative_deepening(
     start: Instant,
     emit_info: bool,
 ) -> (Move, i32, u8, Vec<Move>) {
+    if let Some(net) = searcher.net {
+        searcher.acc_stack[0].refresh(net, board);
+    }
     let mut best_move = default_move;
     let mut best_score = 0i32;
     let mut best_pv = vec![best_move];
@@ -609,9 +695,9 @@ fn score_from_tt(score: i32, ply: usize) -> i32 {
 
 /// Smarter swindle score for theoretically drawn TB positions:
 /// keep pieces on board when ahead so weaker opponents must find only-moves.
+/// Takes the active evaluator's raw score (NNUE or HCE) from the caller.
 #[inline]
-fn tb_draw_swindle_eval(board: &Board, total_pieces: i32) -> i32 {
-    let raw = hce::evaluate(board);
+fn tb_draw_swindle_eval(raw: i32, total_pieces: i32) -> i32 {
     let mut s = (raw / 6).clamp(-70, 70);
     if raw > 25 {
         s += total_pieces.min(6) * 2;
@@ -646,6 +732,10 @@ struct Searcher<'a> {
     tb_cut_pieces: u8,
     tb_cut_men: u8,
     tb_cut_draws: bool,
+    swindle_gens: u64,
+    net: Option<&'a Network>,
+    node_limit: u64, // u64::MAX for timed search
+    acc_stack: Box<[Accumulator; MAX_PLY]>,
     root_allowed: Option<&'a [Move]>,
     tables: &'a mut WorkerTables,
     deadline: Instant,
@@ -674,6 +764,9 @@ impl<'a> Searcher<'a> {
         tb_cut_pieces: u8,
         tb_cut_men: u8,
         tb_cut_draws: bool,
+        swindle_gens: u64,
+        net: Option<&'a Network>,
+        node_limit: u64,
         root_allowed: Option<&'a [Move]>,
         tables: &'a mut WorkerTables,
         deadline: Instant,
@@ -691,6 +784,10 @@ impl<'a> Searcher<'a> {
             tb_cut_pieces,
             tb_cut_men,
             tb_cut_draws,
+            swindle_gens,
+            net,
+            node_limit,
+            acc_stack: Box::new([Accumulator::default(); MAX_PLY]),
             root_allowed,
             tables,
             deadline,
@@ -726,9 +823,33 @@ impl<'a> Searcher<'a> {
     }
 
     #[inline]
+    fn push_acc(&mut self, old_board: &Board, next_board: &Board, mv: Move, ply: usize) {
+        if let Some(net) = self.net {
+            let (left, right) = self.acc_stack.split_at_mut(ply + 1);
+            right[0].apply_move(&left[ply], net, old_board, next_board, mv);
+        }
+    }
+
+    #[inline]
+    fn eval_ply(&self, board: &Board, ply: usize) -> i32 {
+        if let Some(net) = self.net {
+            if ply < MAX_PLY {
+                return net.evaluate(&self.acc_stack[ply], board);
+            }
+        }
+        hce::evaluate(board)
+    }
+
+    #[inline]
     fn bump_node(&mut self) {
         self.nodes += 1;
         self.unflushed_nodes += 1;
+        if self.node_limit != u64::MAX {
+            if (self.nodes & 127) == 0 && self.completed_depth >= 1 && self.nodes >= self.node_limit {
+                self.abort = true;
+            }
+            return;
+        }
         if (self.nodes & 2047) == 0 {
             self.shared_nodes
                 .fetch_add(self.unflushed_nodes, Ordering::Relaxed);
@@ -841,6 +962,30 @@ impl<'a> Searcher<'a> {
         let mat_slot = &mut self.tables.mat_corr[stm][Self::mat_corr_idx(board)];
         let w2 = (weight / 2).max(1);
         *mat_slot = ((*mat_slot * (256 - w2) + target * w2) / 256).clamp(-CORR_MAX, CORR_MAX);
+    }
+
+    /// Whether a TT hit's score/bound is valid given TB draw-swindle mode transitions.
+    /// Because piece count never increases in Checkers, a `tb_cut_draws == false` search
+    /// only ever touches `<= max_tb` positions, so `> max_tb` entries are never polluted.
+    #[inline]
+    fn can_use_tt_entry(&self, hit: &TTProbe, total_pieces: u8, max_tb: u8) -> bool {
+        if total_pieces <= max_tb {
+            if !self.tb_cut_draws {
+                hit.generation == self.tt.generation()
+            } else {
+                (self.swindle_gens & (1u64 << hit.generation)) == 0
+            }
+        } else {
+            true
+        }
+    }
+
+    #[inline]
+    fn is_stale_tb_score(&self, score: i32, can_cut_tb: bool, total_pieces: u8, max_tb: u8) -> bool {
+        !can_cut_tb
+            && total_pieces <= max_tb
+            && score.abs() >= TB_BOUND
+            && score.abs() < MATE_BOUND
     }
 
     #[inline]
@@ -999,7 +1144,7 @@ impl<'a> Searcher<'a> {
             return 0;
         }
         if ply >= MAX_PLY - 1 {
-            return hce::evaluate(board);
+            return self.eval_ply(board, ply);
         }
 
         if !has_captures(board) {
@@ -1023,14 +1168,14 @@ impl<'a> Searcher<'a> {
                         Wdl::Win => return TB_WIN - ply as i32,
                         Wdl::Loss => return -TB_WIN + ply as i32,
                         Wdl::Draw if self.tb_cut_draws => {
-                            return tb_draw_swindle_eval(board, total_pieces);
+                            return tb_draw_swindle_eval(self.eval_ply(board, ply), total_pieces);
                         }
                         _ => {}
                     }
                 }
             }
 
-            return self.eval_with_corr(board, men_hash, hce::evaluate(board));
+            return self.eval_with_corr(board, men_hash, self.eval_ply(board, ply));
         }
 
         let mut moves = generate_moves_search(board);
@@ -1054,6 +1199,7 @@ impl<'a> Searcher<'a> {
             Self::pick_best(slice, scores, i);
             let mv = slice[i];
             let next = board.make_move(mv);
+            self.push_acc(board, &next, mv, ply);
             let next_mh = next_men_hash(men_hash, board, mv);
             let score = -self.qsearch(&next, next_mh, -beta, -alpha, ply + 1);
             if self.abort {
@@ -1090,7 +1236,7 @@ impl<'a> Searcher<'a> {
         }
 
         if ply >= MAX_PLY - 1 {
-            return hce::evaluate(board);
+            return self.eval_ply(board, ply);
         }
 
         // 1. Instant 9-instruction stalemate check BEFORE draws, TT, or MoveList generation
@@ -1125,14 +1271,10 @@ impl<'a> Searcher<'a> {
             if !is_pv
                 && hit.depth_frac >= depth
                 && board.halfmove_clock < 60
-                && (self.tb_cut_draws || hit.generation == self.tt.generation())
+                && self.can_use_tt_entry(hit, total_pieces as u8, max_tb)
             {
                 let tt_score = score_from_tt(hit.score, ply);
-                let stale_tb = !can_cut_tb
-                    && (total_pieces as u8) <= max_tb
-                    && tt_score.abs() >= TB_BOUND
-                    && tt_score.abs() < MATE_BOUND;
-                if !stale_tb {
+                if !self.is_stale_tb_score(tt_score, can_cut_tb, total_pieces as u8, max_tb) {
                     match hit.bound {
                         BOUND_EXACT => return tt_score,
                         BOUND_LOWER if tt_score >= beta => return tt_score,
@@ -1177,7 +1319,7 @@ impl<'a> Searcher<'a> {
                         return sc;
                     }
                     Wdl::Draw if self.tb_cut_draws => {
-                        return tb_draw_swindle_eval(board, total_pieces);
+                        return tb_draw_swindle_eval(self.eval_ply(board, ply), total_pieces);
                     }
                     _ => {}
                 }
@@ -1191,10 +1333,10 @@ impl<'a> Searcher<'a> {
                     if hit.eval != EVAL_NONE && board.halfmove_clock <= 32 {
                         hit.eval as i32
                     } else {
-                        hce::evaluate(board)
+                        self.eval_ply(board, ply)
                     }
                 } else {
-                    hce::evaluate(board)
+                    self.eval_ply(board, ply)
                 };
                 return self.eval_with_corr(board, men_hash, raw_eval);
             }
@@ -1207,10 +1349,10 @@ impl<'a> Searcher<'a> {
                 if hit.eval != EVAL_NONE && board.halfmove_clock <= 32 {
                     hit.eval as i32
                 } else {
-                    hce::evaluate(board)
+                    self.eval_ply(board, ply)
                 }
             } else {
-                hce::evaluate(board)
+                self.eval_ply(board, ply)
             };
             let ev = self.eval_with_corr(board, men_hash, raw);
             self.stack[ply].static_eval = ev;
@@ -1300,14 +1442,12 @@ impl<'a> Searcher<'a> {
                 if let Some(chit) = self.tt.probe(ch) {
                     if chit.depth_frac >= req_depth
                         && (chit.bound == BOUND_EXACT || chit.bound == BOUND_UPPER)
-                        && (self.tb_cut_draws || chit.generation == self.tt.generation())
+                        && self.can_use_tt_entry(&chit, total_pieces as u8, max_tb)
                     {
                         let sc = -score_from_tt(chit.score, ply + 1);
-                        let stale_tb = !can_cut_tb
-                            && (total_pieces as u8) <= max_tb
-                            && sc.abs() >= TB_BOUND
-                            && sc.abs() < MATE_BOUND;
-                        if !stale_tb && sc >= beta {
+                        if !self.is_stale_tb_score(sc, can_cut_tb, total_pieces as u8, max_tb)
+                            && sc >= beta
+                        {
                             self.tt.store(
                                 hash,
                                 score_to_tt(sc, ply),
@@ -1336,14 +1476,12 @@ impl<'a> Searcher<'a> {
             if let Some(hit) = &tt_hit {
                 if hit.depth_frac >= pc_depth
                     && hit.bound != BOUND_UPPER
-                    && (self.tb_cut_draws || hit.generation == self.tt.generation())
+                    && self.can_use_tt_entry(hit, total_pieces as u8, max_tb)
                 {
                     let tt_score = score_from_tt(hit.score, ply);
-                    let stale_tb = !can_cut_tb
-                        && (total_pieces as u8) <= max_tb
-                        && tt_score.abs() >= TB_BOUND
-                        && tt_score.abs() < MATE_BOUND;
-                    if !stale_tb && tt_score >= pc_beta {
+                    if !self.is_stale_tb_score(tt_score, can_cut_tb, total_pieces as u8, max_tb)
+                        && tt_score >= pc_beta
+                    {
                         return pc_beta;
                     }
                 }
@@ -1361,6 +1499,7 @@ impl<'a> Searcher<'a> {
                 self.tt.prefetch(child_hash);
                 let child_mh = next_men_hash(men_hash, board, mv);
                 let next = board.make_move(mv);
+                self.push_acc(board, &next, mv, ply);
 
                 self.stack[ply].played_quiet_id = if !mv.is_capture() {
                     quiet_move_id(mv)
@@ -1560,6 +1699,7 @@ impl<'a> Searcher<'a> {
             self.tt.prefetch(child_hash);
             let child_mh = next_men_hash(men_hash, board, mv);
             let next = board.make_move(mv);
+            self.push_acc(board, &next, mv, ply);
 
             self.stack[ply].played_quiet_id = if !mv.is_capture() {
                 quiet_move_id(mv)
@@ -1807,6 +1947,9 @@ mod tests {
             6,
             255,
             true,
+            0,
+            None,
+            u64::MAX,
             None,
             &mut eng.workers[0],
             Instant::now() + Duration::from_secs(5),
@@ -1831,6 +1974,56 @@ mod tests {
         s.root_rep_idx = s.rep_stack.len() - 1;
         s.rep_stack.extend([1, 2, 3, root]);
         assert!(s.is_repetition(40));
+    }
+
+    #[test]
+    fn swindle_generation_entries_rejected_in_normal_tb_mode() {
+        let mut eng = Engine::new_no_tb(1);
+        let stop = AtomicBool::new(false);
+        let shared = AtomicU64::new(0);
+        let swindle_gen = eng.tt.generation();
+        let swindle_gens = 1u64 << swindle_gen;
+        eng.tt.new_generation(); // move to next generation
+
+        let s = Searcher::new(
+            0,
+            &eng.tt,
+            &eng.tb,
+            &eng.egdb,
+            6,
+            255,
+            true, // normal TB mode (tb_cut_draws = true)
+            swindle_gens,
+            None,
+            u64::MAX,
+            None,
+            &mut eng.workers[0],
+            Instant::now() + Duration::from_secs(5),
+            &stop,
+            &shared,
+            vec![1],
+            0,
+        );
+
+        let swindle_hit = TTProbe {
+            score: 180,
+            eval: 180,
+            best_from: 0,
+            best_to: 4,
+            cap_count: 0,
+            has_move: true,
+            depth_frac: 10 * ONE_PLY,
+            bound: BOUND_EXACT,
+            generation: swindle_gen,
+        };
+        assert!(!s.can_use_tt_entry(&swindle_hit, 6, 6));
+        assert!(s.can_use_tt_entry(&swindle_hit, 7, 6)); // > max_tb unaffected
+
+        let clean_hit = TTProbe {
+            generation: eng.tt.generation(),
+            ..swindle_hit
+        };
+        assert!(s.can_use_tt_entry(&clean_hit, 6, 6));
     }
 
     #[test]
