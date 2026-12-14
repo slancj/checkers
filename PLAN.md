@@ -25,6 +25,11 @@
       or `ssh beefyboi@192.168.10.69 'cd ~/checkers && python3 -u tools/sprt.py ... --concurrency 4'`.
     - Repo lives at `~/checkers` (same deploy script, `--host beefyboi@192.168.10.69`);
       copy `tb/` (151 MB) and the SimpleCheckers opponent binary from scrawnyboi when benchmarking there.
+    - **NNUE training host (never the local PC):** `~/nnue-venv` (uv-managed CPython 3.12.16,
+      torch 2.15.0+cpu, numpy 2.5.5). GPUs on both remotes are occupied by strata
+      (~7/8 GB each), so training is CPU-only — beefyboi's 8 cores run ~42 s/epoch on 5M
+      positions. Run in tmux (`nnue_train1`), log to `~/checkers/data/train_gen<N>.log`
+      (deploy rsync excludes `data/`, so the log survives deploys).
 - **Benchmarks vs `SimpleCheckers 1.15` (100 games @ 100ms/move, 3-ply paired openings; full structured log in [BENCHMARKS.md](BENCHMARKS.md), auto-appended by `bench_simplech.sh`):**
   - Gen 0 HCE (no TB): **46 W – 45 D – 9 L** (**68.5%**, **+135.0 Elo**)
   - Gen 0 HCE + 5-piece WDL/DTC TB: **59 W – 35 D – 6 L** (**76.5%**, **+205.0 Elo**)
