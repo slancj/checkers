@@ -16,6 +16,7 @@ appends a row to the auto-appended table at the bottom after each run — keep t
 | 2026-12-13 | (6-bug bundle, uncommitted) vs a46fb83 | Head-to-head full bundle | 46* | 100ms | 101 | 11 | 14 | 21 | 39.1% | −76.8 | −1.29 | *Killed at 46/200: Bugs #1/#3/#4/#5 widened search (depth 15 vs 17 @2s startpos). Only Bug #6 (swindle_gens) kept. |
 | 2026-12-13 | bf1546a + LMR flip vs bf1546a | Solo SPRT: LMR `has_captures(&next)` r += → r −= ONE_PLY/2 | 182* | 100ms | 101 | 39 | 90 | 53 | 46.2% | −26.8 | −2.95 | *SPRT FAILED at 182 games (concurrency 4, local). Flip rejected; baseline LMR kept. |
 | 2026-12-13 | 370180d + ETC6 vs 370180d | Solo SPRT: ETC threshold depth≥3 → depth≥6 plies | 200 | 100ms | 101 | 49 | 95 | 56 | 48.3% | −12.2 | −1.95 | Full 200g on beefyboi (concurrency 4). Negative point estimate; rejected, ETC stays at depth≥3. |
+| 2026-12-13 | gen1 net `65e7f8a4` vs HCE | Solo SPRT: Gen1 NNUE (embedded) vs HCE | 70* | 100ms | 101 | 31 | 30 | 9 | 65.7% | +113.0 | +2.96 | *SPRT PASSED at 70 games (beefyboi, concurrency 4). Gen1: 20 epochs on 5,008,419 HCE-teacher positions (K=70, val 0.002053). Promoted to default embedded net. |
 
 Perft speed: 64M nps (pre-upgrade) → 102M nps (packed Move + MaybeUninit MoveList) at depth 11.
 
