@@ -237,6 +237,9 @@ pub fn run_datagen(
 
                         // Small exploration noise on early plies of non-endgame starts
                         if !is_endgame_start && ply < 4 && moves.len() > 1 && rng.range(10) == 0 {
+                            // Random move: positions recorded so far would get a
+                            // WDL label belonging to the post-blunder game.
+                            game_buf.clear();
                             let mv = moves.as_slice()[rng.range(moves.len())];
                             board = board.make_move(mv);
                             history.push(compute_hash(&board));

@@ -65,7 +65,7 @@ pub fn apply_position_cmd(args: &str) -> Result<(Board, Vec<u64>), String> {
     Ok((board, history))
 }
 
-pub fn run_uci_loop(threads: usize, eval_mode: EvalMode) {
+pub fn run_uci_loop(threads: usize, mut eval_mode: EvalMode) {
     let stdin = io::stdin();
 
     // Engine (TT allocation + TB/EGDB load) is built lazily on `isready`
@@ -129,14 +129,21 @@ pub fn run_uci_loop(threads: usize, eval_mode: EvalMode) {
                 {
                     let val = toks[3];
                     if val.eq_ignore_ascii_case("hce") || val.eq_ignore_ascii_case("none") {
+                        eval_mode = EvalMode::Hce;
                         if let Some(eng) = &mut engine {
                             eng.set_network(None);
                         }
-                    } else if !val.eq_ignore_ascii_case("embedded") {
+                    } else if val.eq_ignore_ascii_case("embedded") {
+                        eval_mode = EvalMode::Auto;
+                        if let Some(eng) = &mut engine {
+                            eng.set_network(Network::load_embedded().map(Arc::from));
+                        }
+                    } else {
+                        eval_mode = EvalMode::File(PathBuf::from(val));
                         apply_eval_mode(
                             engine
                                 .get_or_insert_with(|| make_engine(threads, &eval_mode)),
-                            &EvalMode::File(PathBuf::from(val)),
+                            &eval_mode,
                         );
                     }
                 }

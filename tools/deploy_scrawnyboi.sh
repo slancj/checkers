@@ -69,7 +69,9 @@ rsync -az --delete \
     --exclude '__pycache__/' \
     --exclude '*.pyc' \
     --exclude 'data/' \
-    --exclude 'nets/' \
+    --include 'nets/' \
+    --include 'nets/nnue.bin' \
+    --exclude 'nets/*' \
     --exclude 'tb/' \
     "$REPO_ROOT/" "$REMOTE_HOST:$REMOTE_DIR/"
 

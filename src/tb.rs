@@ -1440,7 +1440,24 @@ pub fn pick_tb_dtc_move(tb: &Tablebase, board: &Board, moves: &[Move]) -> Move {
 
 /// Helper to resolve default `./tb` directory path
 pub fn default_tb_dir() -> PathBuf {
-    PathBuf::from("tb")
+    let cwd_tb = PathBuf::from("tb");
+    if cwd_tb.is_dir() {
+        return cwd_tb;
+    }
+    // Fall back to a `tb` directory beside (or above) the executable so the
+    // engine still finds its tablebases when launched from another cwd
+    // (e.g. <repo>/target/release/checkers -> <repo>/tb).
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent().map(|p| p.to_path_buf());
+        while let Some(d) = dir {
+            let cand = d.join("tb");
+            if cand.is_dir() {
+                return cand;
+            }
+            dir = d.parent().map(|p| p.to_path_buf());
+        }
+    }
+    cwd_tb
 }
 
 #[cfg(test)]

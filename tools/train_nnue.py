@@ -178,10 +178,13 @@ def main() -> None:
     print(f"Loaded {n_total:,} positions from {len(args.data)} file(s)")
 
     rng = np.random.default_rng(42)
-    perm = rng.permutation(n_total)
+    # Contiguous tail split: data is game-sequential, so whole games land in
+    # validation (no adjacent-position leakage across the split). With
+    # multiple files concatenated, validation = the newest teacher's tail
+    # games (e.g. gen2.bin when training on gen1.bin + gen2.bin).
     n_val = min(max(n_total // 20, 10_000), 250_000)
-    val_idx = perm[:n_val]
-    tr_idx = perm[n_val:]
+    val_idx = np.arange(n_total - n_val, n_total)
+    tr_idx = np.arange(0, n_total - n_val)
 
     # Keep compact tensors on CPU RAM (16 bytes/pos) and stream batches to GPU
     black_all = torch.from_numpy(raw["black"].astype(np.int64))
