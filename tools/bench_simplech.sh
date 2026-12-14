@@ -84,7 +84,9 @@ if [[ "$USE_SPRT" -eq 1 ]]; then
 fi
 
 echo "==> [scrawnyboi] Running $GAMES-game match vs SimpleCheckers 1.15 @ ${MOVETIME}ms/move (seed=$SEED)..."
-ssh -o BatchMode=yes "$REMOTE_HOST" "bash -s" <<EOF
+MATCH_LOG="$(mktemp)"
+trap 'rm -f "$MATCH_LOG"' EXIT
+ssh -o BatchMode=yes "$REMOTE_HOST" "bash -s" <<EOF | tee "$MATCH_LOG"
 set -euo pipefail
 if [[ ! -x $SIMPLECH_BIN ]]; then
     echo "Error: $SIMPLECH_BIN not found on scrawnyboi." >&2
@@ -94,3 +96,26 @@ cd $REMOTE_DIR
 python3 -u tools/sprt.py ./target/release/checkers $SIMPLECH_BIN \
     --games $GAMES --movetime $MOVETIME --seed $SEED $SPRT_FLAG
 EOF
+
+# Append the result to BENCHMARKS.md (auto-appended table at end of file)
+BENCH_FILE="$REPO_ROOT/BENCHMARKS.md"
+FINAL_LINE="$(grep -E '^\[[[:space:]]*[0-9]+/[0-9]+\]' "$MATCH_LOG" | tail -n 1 || true)"
+if [[ -n "$FINAL_LINE" && -f "$BENCH_FILE" ]]; then
+    PLAYED="$(echo "$FINAL_LINE" | grep -oE '\[[[:space:]]*[0-9]+' | grep -oE '[0-9]+' || true)"
+    WINS="$(echo "$FINAL_LINE" | grep -oE 'W:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' || true)"
+    DRAWS="$(echo "$FINAL_LINE" | grep -oE 'D:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' || true)"
+    LOSSES="$(echo "$FINAL_LINE" | grep -oE 'L:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' || true)"
+    ELO="$(echo "$FINAL_LINE" | grep -oE 'Elo:[[:space:]]*[+-][0-9]+\.[0-9]' | grep -oE '[+-][0-9]+\.[0-9]' || true)"
+    LLR="$(echo "$FINAL_LINE" | grep -oE 'LLR:[[:space:]]*[+-][0-9]+\.[0-9]+' | grep -oE '[+-][0-9]+\.[0-9]+' || true)"
+    if [[ -n "$PLAYED" && -n "$WINS" && -n "$DRAWS" && -n "$LOSSES" ]]; then
+        SCORE_PCT="$(awk -v w="$WINS" -v d="$DRAWS" -v n="$PLAYED" 'BEGIN { printf "%.1f", (w + d/2) * 100 / n }')"
+        COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "-")"
+        ROW="| $(date +%F) | $COMMIT | vs SimpleCheckers 1.15 | $PLAYED | ${MOVETIME}ms | $SEED | $WINS | $DRAWS | $LOSSES | ${SCORE_PCT}% | ${ELO:-—} | ${LLR:-—} | auto (bench_simplech.sh) |"
+        echo "$ROW" >> "$BENCH_FILE"
+        echo "==> Appended result to BENCHMARKS.md: $ROW"
+    else
+        echo "==> Warning: could not parse final scoreboard line, BENCHMARKS.md not updated." >&2
+    fi
+else
+    echo "==> Warning: no final scoreboard line found, BENCHMARKS.md not updated." >&2
+fi

@@ -16,7 +16,7 @@
   - Stage 1 opponent (`SimpleCheckers 1.15` Mini-UCI): `~/opponents/simplech_uci/simplech_uci`.
   - Automated 100-game benchmark: `./tools/bench_simplech.sh` (`sprt.py --no-sprt`).
   - **6-piece pure-Rust TB:** `egtb6` generation **DONE** — `~/checkers/tb/` now holds complete 2..=6 WDL (2..=5 DTC); Cake `egdb_data/` retained but unused while pure-Rust 6-piece is present.
-- **Benchmarks vs `SimpleCheckers 1.15` (100 games @ 100ms/move, 3-ply paired openings):**
+- **Benchmarks vs `SimpleCheckers 1.15` (100 games @ 100ms/move, 3-ply paired openings; full structured log in [BENCHMARKS.md](BENCHMARKS.md), auto-appended by `bench_simplech.sh`):**
   - Gen 0 HCE (no TB): **46 W – 45 D – 9 L** (**68.5%**, **+135.0 Elo**)
   - Gen 0 HCE + 5-piece WDL/DTC TB: **59 W – 35 D – 6 L** (**76.5%**, **+205.0 Elo**)
   - Gen 0 HCE + 6-piece Cake EGDB (pre-audit): **54 W – 36 D – 10 L** (**72.0%**, **+164.1 Elo**)
