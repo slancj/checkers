@@ -27,6 +27,7 @@ Options:
   --movetime <ms>   Milliseconds per move (default: $MOVETIME)
   --seed <N>        RNG seed for 3-move openings (default: $SEED)
   --concurrency <N> Parallel engine pairs in sprt.py (default: $CONCURRENCY)
+  Env: SCRAWNYBOI_HOST / SCRAWNYBOI_DIR override the remote (e.g. beefyboi@192.168.10.69)
   --skip-deploy     Skip syncing/building on scrawnyboi
   --no-test         Skip cargo test during deploy
   --sprt            Enable early SPRT stopping (default: play all games)

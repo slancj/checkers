@@ -21,7 +21,7 @@ Options:
   --no-test        Skip 'cargo test' on remote
   --bench          Run a 2.0s UCI startpos benchmark after building
   --cmd "<args>"   Run './target/release/checkers <args>' after building
-  --host <target>  Override SSH target (default: $REMOTE_HOST)
+  --host <target>  Override SSH target (default: $REMOTE_HOST; alternative: beefyboi@192.168.10.69)
   --dir <path>     Override remote directory (default: $REMOTE_DIR)
   -h, --help       Show this help
 EOF

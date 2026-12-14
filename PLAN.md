@@ -11,11 +11,20 @@
 - **Rules ([SPEC.md](SPEC.md)):**
   - Standard 8×8 English Draughts, `2.0s` max per move, Mini-UCI protocol.
   - **Tablebases are allowed.** From-scratch neural nets & engine code only.
-- **Remote Server (`scrawnyboi@192.168.10.67`, 8-core Xeon W-2125, 62 GiB RAM):**
-  - Deploy & build: `./tools/deploy_scrawnyboi.sh` (excludes `tb/` and `data/`).
-  - Stage 1 opponent (`SimpleCheckers 1.15` Mini-UCI): `~/opponents/simplech_uci/simplech_uci`.
-  - Automated 100-game benchmark: `./tools/bench_simplech.sh` (`sprt.py --no-sprt`).
-  - **6-piece pure-Rust TB:** `egtb6` generation **DONE** — `~/checkers/tb/` now holds complete 2..=6 WDL (2..=5 DTC); Cake `egdb_data/` retained but unused while pure-Rust 6-piece is present.
+- **Remote Servers:**
+  - **Primary (`scrawnyboi@192.168.10.67`, 8-core Xeon W-2125, 62 GiB RAM, 2× Quadro RTX 4000):**
+    - Deploy & build: `./tools/deploy_scrawnyboi.sh` (excludes `tb/`, `data/`, `nets/`).
+    - Stage 1 opponent (`SimpleCheckers 1.15` Mini-UCI): `~/opponents/simplech_uci/simplech_uci`.
+    - Automated 100-game benchmark: `./tools/bench_simplech.sh` (`sprt.py --no-sprt`).
+    - **6-piece pure-Rust TB:** `egtb6` generation **DONE** — `~/checkers/tb/` holds complete 2..=6 WDL (2..=5 DTC). (Cake EGDB fully removed from the codebase in `fdbbbc6`.)
+  - **Alternative (`beefyboi@192.168.10.69`, 8 cores, 123 GiB RAM, 2× Quadro RTX 4000):**
+    - Use as a second SPRT/benchmark host (keep the local PC free): all tooling
+      accepts it via the existing env/flags, e.g.
+      `SCRAWNYBOI_HOST=beefyboi@192.168.10.69 ./tools/deploy_scrawnyboi.sh`,
+      `SCRAWNYBOI_HOST=beefyboi@192.168.10.69 ./tools/bench_simplech.sh --concurrency 4`,
+      or `ssh beefyboi@192.168.10.69 'cd ~/checkers && python3 -u tools/sprt.py ... --concurrency 4'`.
+    - Repo lives at `~/checkers` (same deploy script, `--host beefyboi@192.168.10.69`);
+      copy `tb/` (151 MB) and the SimpleCheckers opponent binary from scrawnyboi when benchmarking there.
 - **Benchmarks vs `SimpleCheckers 1.15` (100 games @ 100ms/move, 3-ply paired openings; full structured log in [BENCHMARKS.md](BENCHMARKS.md), auto-appended by `bench_simplech.sh`):**
   - Gen 0 HCE (no TB): **46 W – 45 D – 9 L** (**68.5%**, **+135.0 Elo**)
   - Gen 0 HCE + 5-piece WDL/DTC TB: **59 W – 35 D – 6 L** (**76.5%**, **+205.0 Elo**)
