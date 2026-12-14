@@ -13,6 +13,9 @@ appends a row to the auto-appended table at the bottom after each run — keep t
 | 2026-12-13 | 953cf63 | vs SimpleCheckers 1.15 | 100 | 100ms | 42 | 64 | 33 | 3 | 80.5% | +246.3 | +8.52 | Upgrade bundle (packed moves, tapered HCE, CorrHist/ETC/log-LMR, SMP off) + complete pure-Rust 2..=6 TB (finished between runs; part of delta is TB coverage) |
 | 2026-12-13 | 953cf63 vs 7d04401 | Head-to-head new vs post-audit | 100 | 100ms | 42 | 29 | 46 | 25 | 52.0% | +13.9 | +0.15 | Identical complete pure-Rust TB both sides; positive but inconclusive |
 | 2026-12-13 | 953cf63 | `--threads 4` vs `--threads 1` | 100 | 100ms | 42 | 36 | 50 | 14 | 61.0% | +77.7 | +1.90 | Same binary, Lazy SMP gain at 100ms/move |
+| 2026-12-13 | (6-bug bundle, uncommitted) vs a46fb83 | Head-to-head full bundle | 46* | 100ms | 101 | 11 | 14 | 21 | 39.1% | −76.8 | −1.29 | *Killed at 46/200: Bugs #1/#3/#4/#5 widened search (depth 15 vs 17 @2s startpos). Only Bug #6 (swindle_gens) kept. |
+| 2026-12-13 | bf1546a + LMR flip vs bf1546a | Solo SPRT: LMR `has_captures(&next)` r += → r −= ONE_PLY/2 | 182* | 100ms | 101 | 39 | 90 | 53 | 46.2% | −26.8 | −2.95 | *SPRT FAILED at 182 games (concurrency 4, local). Flip rejected; baseline LMR kept. |
+| 2026-12-13 | 370180d + ETC6 vs 370180d | Solo SPRT: ETC threshold depth≥3 → depth≥6 plies | 200 | 100ms | 101 | 49 | 95 | 56 | 48.3% | −12.2 | −1.95 | Full 200g on beefyboi (concurrency 4). Negative point estimate; rejected, ETC stays at depth≥3. |
 
 Perft speed: 64M nps (pre-upgrade) → 102M nps (packed Move + MaybeUninit MoveList) at depth 11.
 
