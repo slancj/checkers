@@ -34,10 +34,6 @@ Move syntax:
 
 ## Fair Play & Compute Rules
 
-- **From-Scratch Only:**
-  - No downloaded pre-trained neural nets.
-  - No existing Checkers engines (e.g., Chinook, Cake, KingsRow).
-  - Endgame tablebases **are allowed**.
 - **Time Limit:** `2.0` seconds max per move (wall-clock time).
 - **Match Format:** 10 games total, alternating Black and White. (Optional: if bots draw too much from the starting position, use 5 random 3-move openings and play both colors on each = 10 games.)
 
