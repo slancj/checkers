@@ -17,6 +17,9 @@ appends a row to the auto-appended table at the bottom after each run — keep t
 | 2026-12-13 | bf1546a + LMR flip vs bf1546a | Solo SPRT: LMR `has_captures(&next)` r += → r −= ONE_PLY/2 | 182* | 100ms | 101 | 39 | 90 | 53 | 46.2% | −26.8 | −2.95 | *SPRT FAILED at 182 games (concurrency 4, local). Flip rejected; baseline LMR kept. |
 | 2026-12-13 | 370180d + ETC6 vs 370180d | Solo SPRT: ETC threshold depth≥3 → depth≥6 plies | 200 | 100ms | 101 | 49 | 95 | 56 | 48.3% | −12.2 | −1.95 | Full 200g on beefyboi (concurrency 4). Negative point estimate; rejected, ETC stays at depth≥3. |
 | 2026-12-13 | gen1 net `65e7f8a4` vs HCE | Solo SPRT: Gen1 NNUE (embedded) vs HCE | 70* | 100ms | 101 | 31 | 30 | 9 | 65.7% | +113.0 | +2.96 | *SPRT PASSED at 70 games (beefyboi, concurrency 4). Gen1: 20 epochs on 5,008,419 HCE-teacher positions (K=70, val 0.002053). Promoted to default embedded net. |
+| 2026-12-14 | gen2A net `07e7d2c5` vs gen1 | Solo SPRT: Gen2 Stage A (embedded) vs Gen1 | 74* | 100ms | 101 | 28 | 38 | 8 | 63.5% | +96.3 | +3.01 | *SPRT PASSED at 74 games (scrawnyboi, concurrency 4). Stage A: 16 epochs on gen1+gen2 (10,013,288 pos, λ0.60, K=200 auto-fit, val 0.003703). |
+| 2026-12-14 | gen2B net `25dbab9b` vs gen1 | Solo SPRT: Gen2 Stage B (embedded) vs Gen1 | 100* | 100ms | 101 | 29 | 61 | 10 | 59.5% | +66.8 | +3.13 | *SPRT PASSED at 100 games (scrawnyboi, concurrency 4). Stage B: fine-tune gen2-only from Stage A (`--resume`, λ0.65, lr 3e-4, 6 epochs, val 0.003061). |
+| 2026-12-14 | gen2A vs gen2B | Solo SPRT: Gen2 Stage A vs Stage B | 198* | 100ms | 101 | 41 | 118 | 39 | 50.5% | +3.5 | −0.91 | *Inconclusive dead-even at 198 games (last pair lost to SSH interruption; cannot change verdict). Stage B promoted on tiebreak: better val + pure NNUE-teacher fine-tune (cleaner Gen3 teacher). |
 
 Perft speed: 64M nps (pre-upgrade) → 102M nps (packed Move + MaybeUninit MoveList) at depth 11.
 
