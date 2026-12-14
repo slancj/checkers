@@ -87,6 +87,10 @@ cargo test
 fi
 
 REMOTE_SCRIPT+="echo '==> [scrawnyboi] Building release binary (target-cpu=native)...'
+# rsync -a preserves nnue.bin's old mtime, which can predate the remote's
+# last build fingerprint and make cargo skip the embed rebuild. Touch it
+# (when present) so build.rs reruns and the committed net gets embedded.
+if [ -f nets/nnue.bin ]; then touch nets/nnue.bin; fi
 RUSTFLAGS='-C target-cpu=native' cargo build --release
 "
 
