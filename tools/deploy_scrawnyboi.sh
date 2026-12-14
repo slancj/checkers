@@ -71,7 +71,6 @@ rsync -az --delete \
     --exclude 'data/' \
     --exclude 'nets/' \
     --exclude 'tb/' \
-    --exclude 'egdb_data/' \
     "$REPO_ROOT/" "$REMOTE_HOST:$REMOTE_DIR/"
 
 REMOTE_SCRIPT="set -euo pipefail

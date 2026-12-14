@@ -1,6 +1,5 @@
 /target
 /tb
-/egdb_data
 /data/
 /nets/*
 !/nets/nnue.bin

@@ -1,12 +1,10 @@
 use std::mem::MaybeUninit;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::board::{Board, Color, PROMO_BLACK, PROMO_WHITE};
-use crate::egdb::Egdb;
 use crate::hce;
 use crate::nnue::{Accumulator, Network};
 use crate::movegen::{
@@ -139,7 +137,6 @@ impl WorkerTables {
 pub struct Engine {
     pub tt: TranspositionTable,
     pub tb: Arc<Tablebase>,
-    pub egdb: Arc<Egdb>,
     pub net: Option<Arc<Network>>,
     threads: usize,
     workers: Vec<WorkerTables>,
@@ -164,38 +161,25 @@ impl Engine {
                 tb.total_ram_bytes() as f64 / (1024.0 * 1024.0)
             );
         }
-        let egdb = if tb.max_pieces >= 6 {
-            Egdb::empty()
-        } else {
-            let db = Egdb::open_dir(Path::new("egdb_data"), 6, 64);
-            if db.is_open() {
-                eprintln!(
-                    "info string loaded Cake EGDB 2..={} WDL (64 MB cache)",
-                    db.max_pieces
-                );
-            }
-            db
-        };
         let net = Network::load_embedded().map(Arc::from);
         if net.is_some() {
             eprintln!("info string loaded embedded NNUE net");
         }
-        Self::new_shared(tt_mb, Arc::new(tb), Arc::new(egdb), net, threads)
+        Self::new_shared(tt_mb, Arc::new(tb), net, threads)
     }
 
     pub fn new_no_tb(tt_mb: usize) -> Self {
-        Self::new_with_dbs(tt_mb, Tablebase::empty(), Egdb::empty(), 1)
+        Self::new_with_dbs(tt_mb, Tablebase::empty(), 1)
     }
 
-    pub fn new_with_dbs(tt_mb: usize, tb: Tablebase, egdb: Egdb, threads: usize) -> Self {
-        Self::new_shared(tt_mb, Arc::new(tb), Arc::new(egdb), None, threads)
+    pub fn new_with_dbs(tt_mb: usize, tb: Tablebase, threads: usize) -> Self {
+        Self::new_shared(tt_mb, Arc::new(tb), None, threads)
     }
 
     /// Shared-ownership constructor (one TB/net in RAM shared by datagen workers).
     pub fn new_shared(
         tt_mb: usize,
         tb: Arc<Tablebase>,
-        egdb: Arc<Egdb>,
         net: Option<Arc<Network>>,
         threads: usize,
     ) -> Self {
@@ -204,7 +188,6 @@ impl Engine {
         Self {
             tt: TranspositionTable::new_mb(tt_mb),
             tb,
-            egdb,
             net,
             threads,
             workers,
@@ -230,71 +213,6 @@ impl Engine {
         let threads = threads.clamp(1, 64);
         self.threads = threads;
         self.workers.resize_with(threads, WorkerTables::new);
-    }
-
-    #[inline]
-    fn max_tb_pieces(&self) -> u8 {
-        self.tb.max_pieces.max(self.egdb.max_pieces)
-    }
-
-    /// Unified WDL probe across `tb` (2..=max_pieces) and `egdb` (falling back to `tb` on 6->4 captures)
-    fn probe_wdl_any(&self, board: &Board) -> Option<Wdl> {
-        if board.black == 0 || board.white == 0 {
-            let stm_has = match board.stm {
-                Color::Black => board.black != 0,
-                Color::White => board.white != 0,
-            };
-            return Some(if stm_has { Wdl::Win } else { Wdl::Loss });
-        }
-        let pieces = (board.black | board.white).count_ones() as u8;
-        if pieces > self.max_tb_pieces() {
-            return None;
-        }
-        if has_captures(board) {
-            let moves = generate_moves_search(board);
-            let mut best = Wdl::Loss;
-            for &mv in moves.as_slice() {
-                let next = board.make_move(mv);
-                let val = self.probe_wdl_any(&next)?.neg();
-                if val == Wdl::Win {
-                    return Some(Wdl::Win);
-                }
-                if val == Wdl::Draw {
-                    best = Wdl::Draw;
-                }
-            }
-            return Some(best);
-        }
-        if pieces <= self.tb.max_pieces {
-            self.tb.probe_quiet_wdl(board)
-        } else {
-            self.egdb.probe_quiet_wdl(board)
-        }
-    }
-
-    /// Cycle-free 1-ply fallback for 6-piece root children that hit `egdb`'s `has_opp_captures` blind spot
-    fn probe_wdl_root_child(&self, board: &Board) -> Option<Wdl> {
-        if let Some(w) = self.probe_wdl_any(board) {
-            return Some(w);
-        }
-        if has_captures(board) {
-            return None;
-        }
-        let moves = generate_moves_search(board);
-        if moves.is_empty() {
-            return Some(Wdl::Loss);
-        }
-        let mut best = Wdl::Loss;
-        for &mv in moves.as_slice() {
-            let val = self.probe_wdl_any(&board.make_move(mv))?.neg();
-            if val == Wdl::Win {
-                return Some(Wdl::Win);
-            }
-            if val == Wdl::Draw {
-                best = Wdl::Draw;
-            }
-        }
-        Some(best)
     }
 
     pub fn new_game(&mut self) {
@@ -388,11 +306,11 @@ impl Engine {
         let pieces_u8 = pieces as u8;
         let men_u8 = ((board.black | board.white) & !board.kings).count_ones() as u8;
         let mut root_allowed_vec: Option<Vec<Move>> = None;
-        let mut tb_cut_pieces = self.max_tb_pieces();
+        let mut tb_cut_pieces = self.tb.max_pieces;
         let mut tb_cut_men = 255u8;
         let mut tb_cut_draws = true;
 
-        if pieces_u8 <= self.max_tb_pieces() {
+        if pieces_u8 <= self.tb.max_pieces {
             // (A) All-king <= max_dtc_pieces: exact shortest conversion in <1ms
             if men_u8 == 0 && pieces_u8 <= self.tb.max_dtc_pieces {
                 if let Some(root_wdl) = self.tb.probe_wdl(board) {
@@ -425,7 +343,7 @@ impl Engine {
             let mut best_wdl = Wdl::Loss;
             let mut all_ok = true;
             for &mv in legal.as_slice() {
-                if let Some(child_wdl) = self.probe_wdl_root_child(&board.make_move(mv)) {
+                if let Some(child_wdl) = self.tb.probe_wdl(&board.make_move(mv)) {
                     let my_wdl = child_wdl.neg();
                     if (my_wdl as i32) > (best_wdl as i32) {
                         best_wdl = my_wdl;
@@ -484,7 +402,6 @@ impl Engine {
 
         let tt = &self.tt;
         let tb: &Tablebase = &self.tb;
-        let egdb: &Egdb = &self.egdb;
         let net: Option<&Network> = self.net.as_deref();
         let root_allowed = root_allowed_vec.as_deref();
         let stop = AtomicBool::new(false);
@@ -504,7 +421,6 @@ impl Engine {
                         tid,
                         tt,
                         tb,
-                        egdb,
                         tb_cut_pieces,
                         tb_cut_men,
                         tb_cut_draws,
@@ -537,7 +453,6 @@ impl Engine {
                 0,
                 tt,
                 tb,
-                egdb,
                 tb_cut_pieces,
                 tb_cut_men,
                 tb_cut_draws,
@@ -757,7 +672,6 @@ struct Searcher<'a> {
     tid: usize,
     tt: &'a TranspositionTable,
     tb: &'a Tablebase,
-    egdb: &'a Egdb,
     tb_cut_pieces: u8,
     tb_cut_men: u8,
     tb_cut_draws: bool,
@@ -789,7 +703,6 @@ impl<'a> Searcher<'a> {
         tid: usize,
         tt: &'a TranspositionTable,
         tb: &'a Tablebase,
-        egdb: &'a Egdb,
         tb_cut_pieces: u8,
         tb_cut_men: u8,
         tb_cut_draws: bool,
@@ -809,7 +722,6 @@ impl<'a> Searcher<'a> {
             tid,
             tt,
             tb,
-            egdb,
             tb_cut_pieces,
             tb_cut_men,
             tb_cut_draws,
@@ -1300,7 +1212,7 @@ impl<'a> Searcher<'a> {
 
         let total_pieces = (board.black | board.white).count_ones() as i32;
         let total_men = ((board.black | board.white) & !board.kings).count_ones() as u8;
-        let max_tb = self.tb.max_pieces.max(self.egdb.max_pieces);
+        let max_tb = self.tb.max_pieces;
         let can_cut_tb = (total_pieces as u8) <= max_tb
             && (self.tb_cut_men == 255
                 || (total_pieces as u8) < self.tb_cut_pieces
@@ -1335,11 +1247,7 @@ impl<'a> Searcher<'a> {
 
         // 3b. In-search WDL Tablebase probe (quiet positions only, 40-move guarded on Win & Loss)
         if ply > 0 && !in_capture && excluded.is_null() && can_cut_tb {
-            let opt_wdl = if (total_pieces as u8) <= self.tb.max_pieces {
-                self.tb.probe_quiet_wdl(board)
-            } else {
-                self.egdb.probe_quiet_wdl(board)
-            };
+            let opt_wdl = self.tb.probe_quiet_wdl(board);
             if let Some(wdl) = opt_wdl {
                 match wdl {
                     Wdl::Win if board.halfmove_clock < 60 => {
@@ -1991,7 +1899,6 @@ mod tests {
             0,
             &eng.tt,
             &eng.tb,
-            &eng.egdb,
             6,
             255,
             true,
@@ -2037,7 +1944,6 @@ mod tests {
             0,
             &eng.tt,
             &eng.tb,
-            &eng.egdb,
             6,
             255,
             true, // normal TB mode (tb_cut_draws = true)
@@ -2107,7 +2013,6 @@ mod tests {
             0,
             &eng.tt,
             &eng.tb,
-            &eng.egdb,
             6,
             255,
             true,
@@ -2202,7 +2107,6 @@ mod tests {
             0,
             &eng.tt,
             &eng.tb,
-            &eng.egdb,
             6,
             255,
             true,

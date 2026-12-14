@@ -1,6 +1,5 @@
 mod board;
 mod datagen;
-mod egdb;
 mod hce;
 mod movegen;
 mod nnue;

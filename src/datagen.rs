@@ -7,7 +7,6 @@ use std::thread;
 use std::time::Instant;
 
 use crate::board::{Board, Color, PROMO_BLACK, PROMO_WHITE, VALID_MASK};
-use crate::egdb::Egdb;
 use crate::movegen::{generate_moves_search, has_captures};
 use crate::nnue::Network;
 use crate::search::{Engine, MATE_BOUND, TB_BOUND};
@@ -134,7 +133,6 @@ pub fn run_datagen(
     net: Option<Arc<Network>>,
 ) {
     let tb = Arc::new(Tablebase::load_dir(&default_tb_dir()));
-    let egdb = Arc::new(Egdb::empty());
     eprintln!(
         "Datagen: target={target_positions} positions, nodes={nodes_per_move}/move, threads={threads}, TB=2..={}, eval={}",
         tb.max_pieces,
@@ -154,7 +152,6 @@ pub fn run_datagen(
     thread::scope(|s| {
         for tid in 0..threads.max(1) {
             let tb = Arc::clone(&tb);
-            let egdb = Arc::clone(&egdb);
             let net = net.clone();
             let writer = Arc::clone(&writer);
             let total_pos = Arc::clone(&total_pos);
@@ -164,7 +161,7 @@ pub fn run_datagen(
             let l_cnt = Arc::clone(&l_cnt);
 
             s.spawn(move || {
-                let mut eng = Engine::new_shared(16, tb.clone(), egdb, net, 1);
+                let mut eng = Engine::new_shared(16, tb.clone(), net, 1);
                 let mut rng = Rng(seed ^ ((tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
                 let mut game_buf: Vec<(Board, i16)> = Vec::with_capacity(128);
                 let mut out_batch: Vec<TrainingSample> = Vec::with_capacity(4096);
