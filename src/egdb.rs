@@ -1,15 +1,35 @@
+//! Cake EGDB fallback tablebase wrapper.
+//!
+//! The real FFI implementation is compiled only with `--features cake-egdb`
+//! (which also makes `build.rs` compile/link `vendor/egdb`). The default build
+//! uses the stub below: the pure-Rust 2..=6 TB supersedes Cake, so the
+//! competition binary stays 100% from-scratch Rust with zero Cake code linked.
+
+use crate::board::Board;
+use crate::tb::Wdl;
+
+#[cfg(feature = "cake-egdb")]
 use std::ffi::CString;
+#[cfg(feature = "cake-egdb")]
 use std::os::raw::{c_char, c_int, c_uint, c_void};
+#[cfg(feature = "cake-egdb")]
 use std::path::Path;
 
-use crate::board::{Board, Color};
+#[cfg(feature = "cake-egdb")]
+use crate::board::Color;
+#[cfg(feature = "cake-egdb")]
 use crate::movegen::{generate_moves_search, has_captures};
-use crate::tb::{mask35_to_mask32, Wdl};
+#[cfg(feature = "cake-egdb")]
+use crate::tb::mask35_to_mask32;
 
+#[cfg(feature = "cake-egdb")]
 const EGDB_WIN: c_int = 1;
+#[cfg(feature = "cake-egdb")]
 const EGDB_LOSS: c_int = 2;
+#[cfg(feature = "cake-egdb")]
 const EGDB_DRAW: c_int = 3;
 
+#[cfg(feature = "cake-egdb")]
 extern "C" {
     fn egdb_cake_open_ffi(pieces: c_int, cache_mb: c_int, directory: *const c_char) -> *mut c_void;
     fn egdb_cake_lookup_ffi(
@@ -24,13 +44,17 @@ extern "C" {
 }
 
 pub struct Egdb {
+    #[cfg(feature = "cake-egdb")]
     handle: *mut c_void,
     pub max_pieces: u8,
 }
 
+#[cfg(feature = "cake-egdb")]
 unsafe impl Send for Egdb {}
+#[cfg(feature = "cake-egdb")]
 unsafe impl Sync for Egdb {}
 
+#[cfg(feature = "cake-egdb")]
 impl Drop for Egdb {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -43,11 +67,13 @@ impl Drop for Egdb {
 impl Egdb {
     pub fn empty() -> Self {
         Self {
+            #[cfg(feature = "cake-egdb")]
             handle: std::ptr::null_mut(),
             max_pieces: 0,
         }
     }
 
+    #[cfg(feature = "cake-egdb")]
     pub fn open_dir(dir: &Path, max_pieces: u8, cache_mb: usize) -> Self {
         if !dir.exists() {
             return Self::empty();
@@ -63,11 +89,24 @@ impl Egdb {
         }
     }
 
-    #[inline]
-    pub fn is_open(&self) -> bool {
-        !self.handle.is_null()
+    #[cfg(not(feature = "cake-egdb"))]
+    pub fn open_dir(_dir: &std::path::Path, _max_pieces: u8, _cache_mb: usize) -> Self {
+        Self::empty()
     }
 
+    #[inline]
+    pub fn is_open(&self) -> bool {
+        #[cfg(feature = "cake-egdb")]
+        {
+            !self.handle.is_null()
+        }
+        #[cfg(not(feature = "cake-egdb"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "cake-egdb")]
     #[inline]
     fn has_opp_captures(board: &Board) -> bool {
         let flipped_stm = Board {
@@ -78,6 +117,7 @@ impl Egdb {
     }
 
     /// Probe Cake WLD for a quiet position (neither side has captures).
+    #[cfg(feature = "cake-egdb")]
     #[inline]
     pub fn probe_quiet_wdl(&self, board: &Board) -> Option<Wdl> {
         if self.handle.is_null() {
@@ -108,7 +148,14 @@ impl Egdb {
         }
     }
 
+    #[cfg(not(feature = "cake-egdb"))]
+    #[inline]
+    pub fn probe_quiet_wdl(&self, _board: &Board) -> Option<Wdl> {
+        None
+    }
+
     /// Probe Cake WLD for any position (resolving mandatory captures recursively).
+    #[cfg(feature = "cake-egdb")]
     pub fn probe_wdl(&self, board: &Board) -> Option<Wdl> {
         if self.handle.is_null() {
             return None;
@@ -139,5 +186,10 @@ impl Egdb {
         }
 
         self.probe_quiet_wdl(board)
+    }
+
+    #[cfg(not(feature = "cake-egdb"))]
+    pub fn probe_wdl(&self, _board: &Board) -> Option<Wdl> {
+        None
     }
 }

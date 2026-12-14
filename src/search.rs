@@ -298,9 +298,9 @@ impl Engine {
     }
 
     pub fn new_game(&mut self) {
-        if self.tt.new_generation() {
-            self.swindle_gens = 0;
-        }
+        // Full TT clear happens here (no move clock running), never mid-game.
+        self.tt.clear_and_reset_generation();
+        self.swindle_gens = 0;
         for w in &mut self.workers {
             w.clear();
         }
@@ -336,8 +336,12 @@ impl Engine {
         fast_forced: bool,
         node_limit: u64,
     ) -> SearchResult {
+        // Timer starts first: every microsecond of search setup counts against the budget.
+        let start = Instant::now();
         if self.tt.new_generation() {
-            self.swindle_gens = 0;
+            // Generation wrapped and reused a stale generation number: forget any
+            // swindle-mode marking for it (entries age out via generation mismatch).
+            self.swindle_gens &= !(1u64 << self.tt.generation());
         }
         for w in &mut self.workers {
             w.decay();
@@ -354,7 +358,6 @@ impl Engine {
             };
         }
 
-        let start = Instant::now();
         let effective_ms = if legal.len() == 1 {
             if fast_forced {
                 return SearchResult {
@@ -579,6 +582,9 @@ fn run_iterative_deepening(
     start: Instant,
     emit_info: bool,
 ) -> (Move, i32, u8, Vec<Move>) {
+    for e in searcher.stack.iter_mut() {
+        e.acc_valid = false;
+    }
     if let Some(net) = searcher.net {
         searcher.acc_stack[0].refresh(net, board);
     }
@@ -713,6 +719,11 @@ struct StackEntry {
     has_eval: bool,
     played_quiet_id: usize,
     excluded: Move,
+    // Lazy NNUE accumulator bookkeeping: the child accumulator is materialized in
+    // eval_ply only if this ply actually evaluates (most cut nodes never do).
+    acc_valid: bool,
+    board: Board,
+    move_from_parent: Move,
 }
 
 impl StackEntry {
@@ -721,6 +732,15 @@ impl StackEntry {
         has_eval: false,
         played_quiet_id: NO_QUIET_ID,
         excluded: Move::NULL,
+        acc_valid: false,
+        board: Board {
+            black: 0,
+            white: 0,
+            kings: 0,
+            stm: Color::Black,
+            halfmove_clock: 0,
+        },
+        move_from_parent: Move::NULL,
     };
 }
 
@@ -822,18 +842,36 @@ impl<'a> Searcher<'a> {
         self.shared_nodes.load(Ordering::Relaxed)
     }
 
+    /// Record a child position for lazy accumulator materialization (no SIMD work yet).
     #[inline]
-    fn push_acc(&mut self, old_board: &Board, next_board: &Board, mv: Move, ply: usize) {
-        if let Some(net) = self.net {
-            let (left, right) = self.acc_stack.split_at_mut(ply + 1);
-            right[0].apply_move(&left[ply], net, old_board, next_board, mv);
+    fn set_child_lazy(&mut self, next_board: &Board, mv: Move, ply: usize) {
+        if self.net.is_some() && ply + 1 < MAX_PLY {
+            self.stack[ply + 1].acc_valid = false;
+            self.stack[ply + 1].board = *next_board;
+            self.stack[ply + 1].move_from_parent = mv;
         }
     }
 
     #[inline]
-    fn eval_ply(&self, board: &Board, ply: usize) -> i32 {
+    fn eval_ply(&mut self, board: &Board, ply: usize) -> i32 {
         if let Some(net) = self.net {
             if ply < MAX_PLY {
+                if !self.stack[ply].acc_valid && ply > 0 {
+                    // Walk back to the nearest valid ancestor, then apply forward.
+                    let mut p = ply;
+                    while p > 0 && !self.stack[p].acc_valid {
+                        p -= 1;
+                    }
+                    while p < ply {
+                        let prev_b = self.stack[p].board;
+                        let next_b = self.stack[p + 1].board;
+                        let mv = self.stack[p + 1].move_from_parent;
+                        let (left, right) = self.acc_stack.split_at_mut(p + 1);
+                        right[0].apply_move(&left[p], net, &prev_b, &next_b, mv);
+                        self.stack[p + 1].acc_valid = true;
+                        p += 1;
+                    }
+                }
                 return net.evaluate(&self.acc_stack[ply], board);
             }
         }
@@ -1175,7 +1213,8 @@ impl<'a> Searcher<'a> {
                 }
             }
 
-            return self.eval_with_corr(board, men_hash, self.eval_ply(board, ply));
+            let raw_ev = self.eval_ply(board, ply);
+            return self.eval_with_corr(board, men_hash, raw_ev);
         }
 
         let mut moves = generate_moves_search(board);
@@ -1199,7 +1238,7 @@ impl<'a> Searcher<'a> {
             Self::pick_best(slice, scores, i);
             let mv = slice[i];
             let next = board.make_move(mv);
-            self.push_acc(board, &next, mv, ply);
+            self.set_child_lazy(&next, mv, ply);
             let next_mh = next_men_hash(men_hash, board, mv);
             let score = -self.qsearch(&next, next_mh, -beta, -alpha, ply + 1);
             if self.abort {
@@ -1499,7 +1538,7 @@ impl<'a> Searcher<'a> {
                 self.tt.prefetch(child_hash);
                 let child_mh = next_men_hash(men_hash, board, mv);
                 let next = board.make_move(mv);
-                self.push_acc(board, &next, mv, ply);
+                self.set_child_lazy(&next, mv, ply);
 
                 self.stack[ply].played_quiet_id = if !mv.is_capture() {
                     quiet_move_id(mv)
@@ -1699,7 +1738,7 @@ impl<'a> Searcher<'a> {
             self.tt.prefetch(child_hash);
             let child_mh = next_men_hash(men_hash, board, mv);
             let next = board.make_move(mv);
-            self.push_acc(board, &next, mv, ply);
+            self.set_child_lazy(&next, mv, ply);
 
             self.stack[ply].played_quiet_id = if !mv.is_capture() {
                 quiet_move_id(mv)
@@ -2024,6 +2063,84 @@ mod tests {
             ..swindle_hit
         };
         assert!(s.can_use_tt_entry(&clean_hit, 6, 6));
+    }
+
+    #[test]
+    fn lazy_accumulator_matches_refresh() {
+        // Deterministic non-trivial net: pattern-filled FT/output weights.
+        let mut net = Box::new(Network {
+            ft_weights: [[0; 256]; 512],
+            ft_biases: [0; 256],
+            out_weights: [[0; 512]; 8],
+            out_biases: [0; 8],
+            out_opp_weights: [0; 8],
+        });
+        for i in 0..512 {
+            for j in 0..256 {
+                net.ft_weights[i][j] = (((i * 31 + j * 17) % 11) as i32 - 5) as i16;
+            }
+        }
+        for j in 0..256 {
+            net.ft_biases[j] = ((j % 7) as i16) - 3;
+        }
+        for b in 0..8 {
+            for j in 0..512 {
+                net.out_weights[b][j] = (((b * 13 + j * 7) % 9) as i32 - 4) as i16;
+            }
+            net.out_biases[b] = (b as i32) * 100 - 350;
+            net.out_opp_weights[b] = (b as i32) * 40 - 140;
+        }
+
+        let mut eng = Engine::new_no_tb(4);
+        let stop = AtomicBool::new(false);
+        let shared = AtomicU64::new(0);
+        let mut s = Searcher::new(
+            0,
+            &eng.tt,
+            &eng.tb,
+            &eng.egdb,
+            6,
+            255,
+            true,
+            0,
+            Some(&net),
+            u64::MAX,
+            None,
+            &mut eng.workers[0],
+            Instant::now() + Duration::from_secs(5),
+            &stop,
+            &shared,
+            vec![1],
+            0,
+        );
+
+        let mut board = Board::new();
+        s.acc_stack[0].refresh(&net, &board);
+        let mut ply = 0usize;
+        let mut rng = 0xABCD_EF01u64;
+        for step in 0..300 {
+            let moves = crate::movegen::generate_moves_search(&board);
+            if moves.is_empty() || ply >= 40 {
+                board = Board::new();
+                ply = 0;
+                s.acc_stack[0].refresh(&net, &board);
+                for e in s.stack.iter_mut() {
+                    e.acc_valid = false;
+                }
+                continue;
+            }
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mv = moves.as_slice()[(rng >> 33) as usize % moves.len()];
+            let next = board.make_move(mv);
+            s.set_child_lazy(&next, mv, ply);
+            ply += 1;
+            board = next;
+            if step % 3 == 0 {
+                let lazy = s.eval_ply(&board, ply);
+                let fresh = net.evaluate_board(&board);
+                assert_eq!(lazy, fresh, "lazy accumulator drift at ply {ply}");
+            }
+        }
     }
 
     #[test]

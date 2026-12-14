@@ -38,15 +38,20 @@ class CheckersNNUE(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.ft = nn.Linear(INPUT_SIZE, HIDDEN)
+        # Feature factorization: a shared 128-feature layer folded into all four
+        # king-presence buckets on export (zero runtime cost; rare buckets share
+        # statistical strength with the common ones instead of overfitting).
+        self.ft_shared = nn.Linear(128, HIDDEN, bias=False)
         self.out_w = nn.Parameter(torch.zeros(OUTPUT_BUCKETS, HIDDEN * 2))
         self.out_b = nn.Parameter(torch.zeros(OUTPUT_BUCKETS))
         self.out_opp = nn.Parameter(torch.zeros(OUTPUT_BUCKETS))
         nn.init.kaiming_uniform_(self.ft.weight, a=0.0, nonlinearity="relu")
         nn.init.zeros_(self.ft.bias)
+        nn.init.kaiming_uniform_(self.ft_shared.weight, a=0.0, nonlinearity="relu")
 
-    def forward(self, x_stm, x_opp, bucket, opp_sign):
-        h_stm = torch.clamp(self.ft(x_stm), 0.0, 1.0).square()
-        h_opp = torch.clamp(self.ft(x_opp), 0.0, 1.0).square()
+    def forward(self, x_stm, x_opp, plane_stm, plane_opp, bucket, opp_sign):
+        h_stm = torch.clamp(self.ft(x_stm) + self.ft_shared(plane_stm), 0.0, 1.0).square()
+        h_opp = torch.clamp(self.ft(x_opp) + self.ft_shared(plane_opp), 0.0, 1.0).square()
         h = torch.cat([h_stm, h_opp], dim=1)
         w = self.out_w[bucket]
         raw = (h * w).sum(dim=1) + self.out_b[bucket] + self.out_opp[bucket] * opp_sign
@@ -56,6 +61,7 @@ class CheckersNNUE(nn.Module):
         with torch.no_grad():
             self.ft.weight.clamp_(-1.98, 1.98)
             self.ft.bias.clamp_(-1.98, 1.98)
+            self.ft_shared.weight.clamp_(-1.98, 1.98)
             self.out_w.clamp_(-1.98, 1.98)
 
 
@@ -116,12 +122,17 @@ def decode_batch_gpu(black, white, kings, stm, shifts, even_mask):
         torch.where(has_move, torch.ones_like(b_cnt), -torch.ones_like(b_cnt)),
         torch.zeros_like(b_cnt),
     )
-    return x_stm, x_opp, bucket, opp_sign
+    return x_stm, x_opp, plane_stm, plane_opp, bucket, opp_sign
 
 
 def export_nnue(model: CheckersNNUE, out_path: str) -> None:
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    ft_w = np.round(model.ft.weight.detach().cpu().numpy().T * QA).clip(-32767, 32767).astype("<i2")
+    # Fold the shared factorization layer into every king-presence bucket slice.
+    ft_w_float = model.ft.weight.detach().cpu().numpy().copy()  # [256, 512]
+    shared_w = model.ft_shared.weight.detach().cpu().numpy()   # [256, 128]
+    for b in range(4):
+        ft_w_float[:, b * 128:(b + 1) * 128] += shared_w
+    ft_w = np.round(ft_w_float.T * QA).clip(-32767, 32767).astype("<i2")
     ft_b = np.round(model.ft.bias.detach().cpu().numpy() * QA).clip(-32767, 32767).astype("<i2")
     out_w = np.round(model.out_w.detach().cpu().numpy() * QB).clip(-127, 127).astype("<i2")
     out_b = np.round(model.out_b.detach().cpu().numpy() * (QA * QB)).astype("<i4")
@@ -146,12 +157,14 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=1.5e-3)
     ap.add_argument("--lam", type=float, default=0.75, help="Blend: lam*eval + (1-lam)*wdl")
-    ap.add_argument("--wdl-k", type=float, default=160.0, help="Sigmoid cp scale K")
+    ap.add_argument("--wdl-k", type=float, default=None, help="Sigmoid cp scale K (default: auto-fit on validation set)")
     ap.add_argument("--resume", default=None, help="Optional .pt checkpoint to fine-tune")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Training on {device} | lam={args.lam}, K={args.wdl_k}, epochs={args.epochs}")
+    if device.type == "cpu":
+        torch.set_num_threads(max(1, os.cpu_count() or 8))
+    print(f"Training on {device} | threads={torch.get_num_threads()} | lam={args.lam}, K={args.wdl_k}, epochs={args.epochs}")
 
     arrays = [np.fromfile(p, dtype=SAMPLE_DTYPE) for p in args.data]
     raw = np.concatenate(arrays)
@@ -172,6 +185,20 @@ def main() -> None:
     stm_all = torch.from_numpy(raw["stm"].astype(np.int64))
     wdl_all = torch.from_numpy(raw["wdl"].astype(np.float32) * 0.5)
 
+    if args.wdl_k is None:
+        # Fit the sigmoid centipawn scale K on the validation split: the K whose
+        # sigmoid(score/K) best matches the actual WDL outcomes in MSE.
+        vs = score_all[val_idx].numpy()
+        vw = wdl_all[val_idx].numpy()
+        best_k, best_mse = 160.0, float("inf")
+        for k in np.arange(20.0, 401.0, 5.0):
+            pred = 1.0 / (1.0 + np.exp(-vs / k))
+            mse = float(np.mean((pred - vw) ** 2))
+            if mse < best_mse:
+                best_k, best_mse = float(k), mse
+        args.wdl_k = best_k
+        print(f"Auto-fit wdl_k={best_k:.0f} (val MSE={best_mse:.6f})")
+
     shifts = torch.arange(32, dtype=torch.int64, device=device)[None, :]
     even_mask = torch.tensor([(SYS_EVEN_32 >> i) & 1 for i in range(32)], dtype=torch.float32, device=device)
 
@@ -180,7 +207,9 @@ def main() -> None:
         model.load_state_dict(torch.load(args.resume, map_location=device))
         print(f"Resumed weights from {args.resume}")
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    # No weight decay: clamp_weights() regularizes, and decay would shrink rare
+    # sparse bucket features that only fire in a few percent of positions.
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=1e-5)
 
     best_val = float("inf")
@@ -202,12 +231,12 @@ def main() -> None:
             sc = score_all[idx].to(device, non_blocking=True)
             wdl = wdl_all[idx].to(device, non_blocking=True)
 
-            x_stm, x_opp, bucket, opp_sign = decode_batch_gpu(b, w, k, s, shifts, even_mask)
-            pred_cp = model(x_stm, x_opp, bucket, opp_sign)
+            x_stm, x_opp, plane_stm, plane_opp, bucket, opp_sign = decode_batch_gpu(b, w, k, s, shifts, even_mask)
+            pred_cp = model(x_stm, x_opp, plane_stm, plane_opp, bucket, opp_sign)
             pred_wdl = torch.sigmoid(pred_cp / args.wdl_k)
             target = args.lam * torch.sigmoid(sc / args.wdl_k) + (1.0 - args.lam) * wdl
 
-            loss = ((pred_wdl - target) ** 2).mean()
+            loss = (pred_wdl - target).abs().pow(2.5).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -232,11 +261,11 @@ def main() -> None:
                 sc = score_all[idx].to(device, non_blocking=True)
                 wdl = wdl_all[idx].to(device, non_blocking=True)
 
-                x_stm, x_opp, bucket, opp_sign = decode_batch_gpu(b, w, k, s, shifts, even_mask)
-                pred_cp = model(x_stm, x_opp, bucket, opp_sign)
+                x_stm, x_opp, plane_stm, plane_opp, bucket, opp_sign = decode_batch_gpu(b, w, k, s, shifts, even_mask)
+                pred_cp = model(x_stm, x_opp, plane_stm, plane_opp, bucket, opp_sign)
                 pred_wdl = torch.sigmoid(pred_cp / args.wdl_k)
                 target = args.lam * torch.sigmoid(sc / args.wdl_k) + (1.0 - args.lam) * wdl
-                val_loss_sum += ((pred_wdl - target) ** 2).mean().item()
+                val_loss_sum += (pred_wdl - target).abs().pow(2.5).mean().item()
                 val_batches += 1
 
         tr_loss = tr_loss_sum / max(tr_batches, 1)

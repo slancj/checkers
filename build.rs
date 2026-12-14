@@ -10,6 +10,12 @@ fn main() {
         println!("cargo:rustc-cfg=has_embedded_nnue");
     }
 
+    // Cake EGDB C++ driver is opt-in (`--features cake-egdb`); the default
+    // build is pure Rust and skips compiling/linking vendor/egdb entirely.
+    if env::var_os("CARGO_FEATURE_CAKE_EGDB").is_none() {
+        return;
+    }
+
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let srcs = [
         "vendor/egdb/egdb_cake.cpp",

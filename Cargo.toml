@@ -3,6 +3,12 @@ name = "checkers"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Opt-in: link Ed Gilbert's Cake EGDB C++ driver (vendor/egdb) as a fallback
+# tablebase. Disabled by default: the pure-Rust 2..=6 WDL / 2..=5 DTC TB
+# supersedes it and the competition binary stays 100% from-scratch Rust.
+cake-egdb = []
+
 [profile.release]
 opt-level = 3
 lto = "fat"

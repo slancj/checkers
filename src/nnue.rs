@@ -189,8 +189,10 @@ impl Network {
             0
         };
 
-        let raw_q = (dot / QA) + self.out_biases[bucket] + opp_sign * self.out_opp_weights[bucket];
-        let mut score = (raw_q * SCALE) / (QA * QB);
+        let raw_q = (dot / QA as i64)
+            + self.out_biases[bucket] as i64
+            + opp_sign as i64 * self.out_opp_weights[bucket] as i64;
+        let mut score = ((raw_q * SCALE as i64) / (QA * QB) as i64) as i32;
 
         // Match HCE's smooth 40-move draw decay
         if board.halfmove_clock > 32 {
@@ -289,7 +291,14 @@ impl Accumulator {
 
 #[inline]
 fn vec_add_inplace(dst: &mut [i16; HIDDEN], w: &[i16; HIDDEN]) {
-    #[cfg(target_arch = "x86_64")]
+    // Compile-time fast path when built with -C target-cpu=native on AVX2 hardware:
+    // no runtime CPUID check, and LLVM can inline the AVX2 loop into callers.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        unsafe { vec_add_inplace_avx2(dst, w) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     {
         if is_x86_feature_detected!("avx2") {
             unsafe { vec_add_inplace_avx2(dst, w) };
@@ -303,7 +312,12 @@ fn vec_add_inplace(dst: &mut [i16; HIDDEN], w: &[i16; HIDDEN]) {
 
 #[inline]
 fn vec_sub_inplace(dst: &mut [i16; HIDDEN], w: &[i16; HIDDEN]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        unsafe { vec_sub_inplace_avx2(dst, w) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     {
         if is_x86_feature_detected!("avx2") {
             unsafe { vec_sub_inplace_avx2(dst, w) };
@@ -322,7 +336,12 @@ fn vec_sub_add(
     sub_w: &[i16; HIDDEN],
     add_w: &[i16; HIDDEN],
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        unsafe { vec_sub_add_avx2(dst, src, sub_w, add_w) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     {
         if is_x86_feature_detected!("avx2") {
             unsafe { vec_sub_add_avx2(dst, src, sub_w, add_w) };
@@ -335,8 +354,12 @@ fn vec_sub_add(
 }
 
 #[inline]
-fn dot_screlu(stm: &[i16; HIDDEN], opp: &[i16; HIDDEN], w: &[i16; HIDDEN * 2]) -> i32 {
-    #[cfg(target_arch = "x86_64")]
+fn dot_screlu(stm: &[i16; HIDDEN], opp: &[i16; HIDDEN], w: &[i16; HIDDEN * 2]) -> i64 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        return unsafe { dot_screlu_avx2(stm, opp, w) };
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
     {
         if is_x86_feature_detected!("avx2") {
             return unsafe { dot_screlu_avx2(stm, opp, w) };
@@ -346,15 +369,16 @@ fn dot_screlu(stm: &[i16; HIDDEN], opp: &[i16; HIDDEN], w: &[i16; HIDDEN * 2]) -
 }
 
 #[inline]
-fn dot_screlu_scalar(stm: &[i16; HIDDEN], opp: &[i16; HIDDEN], w: &[i16; HIDDEN * 2]) -> i32 {
-    let mut sum = 0i32;
+fn dot_screlu_scalar(stm: &[i16; HIDDEN], opp: &[i16; HIDDEN], w: &[i16; HIDDEN * 2]) -> i64 {
+    // i64 accumulation: worst case 512 * 255^2 * 127 = 4.22B overflows i32.
+    let mut sum: i64 = 0;
     for i in 0..HIDDEN {
-        let v = (stm[i] as i32).clamp(0, QA);
-        sum += (v * (w[i] as i32)) * v;
+        let v = (stm[i] as i64).clamp(0, QA as i64);
+        sum += (v * (w[i] as i64)) * v;
     }
     for i in 0..HIDDEN {
-        let v = (opp[i] as i32).clamp(0, QA);
-        sum += (v * (w[HIDDEN + i] as i32)) * v;
+        let v = (opp[i] as i64).clamp(0, QA as i64);
+        sum += (v * (w[HIDDEN + i] as i64)) * v;
     }
     sum
 }
@@ -411,7 +435,7 @@ unsafe fn dot_screlu_avx2(
     stm: &[i16; HIDDEN],
     opp: &[i16; HIDDEN],
     w: &[i16; HIDDEN * 2],
-) -> i32 {
+) -> i64 {
     use std::arch::x86_64::*;
     let zero = _mm256_setzero_si256();
     let qa = _mm256_set1_epi16(QA as i16);
@@ -437,14 +461,19 @@ unsafe fn dot_screlu_avx2(
         i += 16;
     }
 
-    let hi128 = _mm256_extracti128_si256(sum, 1);
+    // Horizontal sum in i64: the worst-case total (4.22B) exceeds i32::MAX.
     let lo128 = _mm256_castsi256_si128(sum);
-    let s128 = _mm_add_epi32(lo128, hi128);
-    let hi64 = _mm_unpackhi_epi64(s128, s128);
-    let s64 = _mm_add_epi32(s128, hi64);
-    let hi32 = _mm_shuffle_epi32(s64, 1);
-    let s32 = _mm_add_epi32(s64, hi32);
-    _mm_cvtsi128_si32(s32)
+    let hi128 = _mm256_extracti128_si256(sum, 1);
+    let lo64 = _mm256_cvtepi32_epi64(lo128);
+    let hi64 = _mm256_cvtepi32_epi64(hi128);
+    let s = _mm256_add_epi64(lo64, hi64);
+    let s128 = _mm_add_epi64(
+        _mm256_castsi256_si128(s),
+        _mm256_extracti128_si256(s, 1),
+    );
+    // lane 0 of s64 now holds the full total; extract it directly.
+    let s64 = _mm_add_epi64(s128, _mm_unpackhi_epi64(s128, s128));
+    _mm_cvtsi128_si64(s64)
 }
 
 #[cfg(test)]

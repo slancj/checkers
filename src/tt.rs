@@ -238,15 +238,23 @@ impl TranspositionTable {
         self.generation
     }
 
-    /// Advance TT generation (1..=63). Returns `true` if wrap-around triggered a full table clear.
+    /// Advance TT generation (1..=63). On wrap the counter returns to 1 WITHOUT clearing
+    /// the table (a mid-game 256 MB memset would eat the move clock); returns `true` so
+    /// the caller can invalidate the reused generation's bookkeeping (swindle bitmask).
+    /// Full clears happen only in `new_game`, where no clock is running.
     pub fn new_generation(&mut self) -> bool {
         self.generation = (self.generation + 1) & 0x3F;
         if self.generation == 0 {
-            self.clear();
             self.generation = 1;
             return true;
         }
         false
+    }
+
+    /// Full table clear + generation reset to 1 (called from `new_game` only).
+    pub fn clear_and_reset_generation(&mut self) {
+        self.clear();
+        self.generation = 1;
     }
 
     pub fn clear(&self) {

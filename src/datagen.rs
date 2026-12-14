@@ -215,9 +215,17 @@ pub fn run_datagen(
                             if let Some(wdl) = tb.probe_wdl(&board) {
                                 match wdl {
                                     Wdl::Win => {
+                                        // Record exact TB-labelled quiet endgames (~25%) so NNUE
+                                        // output buckets 0..1 learn Wins/Losses, not only Draws.
+                                        if !has_captures(&board) && rng.range(4) == 0 {
+                                            game_buf.push((board, 900));
+                                        }
                                         break if board.stm == Color::Black { 2 } else { 0 };
                                     }
                                     Wdl::Loss => {
+                                        if !has_captures(&board) && rng.range(4) == 0 {
+                                            game_buf.push((board, -900));
+                                        }
                                         break if board.stm == Color::Black { 0 } else { 2 };
                                     }
                                     Wdl::Draw => {
@@ -244,8 +252,13 @@ pub fn run_datagen(
                             break if board.stm == Color::Black { 0 } else { 2 };
                         };
 
-                        // Record quiet positions only (clean TB score clamping)
-                        let quiet_pos = !has_captures(&board) && !mv.is_capture();
+                        // Record quiet positions only (clean TB score clamping).
+                        // Never record forced single-move positions: search_fixed_nodes
+                        // returns a fake score=0/depth=1 for them (fast_forced).
+                        let quiet_pos = !has_captures(&board)
+                            && !mv.is_capture()
+                            && moves.len() > 1
+                            && res.depth >= 4;
                         let keep_piece_cnt = total_pieces >= 7 || rng.range(10) == 0;
                         if quiet_pos && keep_piece_cnt && res.score.abs() < MATE_BOUND {
                             let clean_sc = if res.score >= TB_BOUND {
@@ -264,22 +277,26 @@ pub fn run_datagen(
                         } else {
                             -res.score
                         };
-                        if black_sc >= 800 {
-                            win_streak += 1;
-                            loss_streak = 0;
-                            draw_streak = 0;
-                        } else if black_sc <= -800 {
-                            loss_streak += 1;
-                            win_streak = 0;
-                            draw_streak = 0;
-                        } else if ply >= 45 && black_sc.abs() <= 15 {
-                            draw_streak += 1;
-                            win_streak = 0;
-                            loss_streak = 0;
-                        } else {
-                            win_streak = 0;
-                            loss_streak = 0;
-                            draw_streak = 0;
+                        // Forced single-move searches return fake score=0: never let
+                        // them move the adjudication streaks.
+                        if moves.len() > 1 {
+                            if black_sc >= 800 {
+                                win_streak += 1;
+                                loss_streak = 0;
+                                draw_streak = 0;
+                            } else if black_sc <= -800 {
+                                loss_streak += 1;
+                                win_streak = 0;
+                                draw_streak = 0;
+                            } else if ply >= 45 && black_sc.abs() <= 15 {
+                                draw_streak += 1;
+                                win_streak = 0;
+                                loss_streak = 0;
+                            } else {
+                                win_streak = 0;
+                                loss_streak = 0;
+                                draw_streak = 0;
+                            }
                         }
 
                         if win_streak >= 4 {
