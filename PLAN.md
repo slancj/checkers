@@ -38,6 +38,10 @@
   - Post-upgrade bundle (packed moves, tapered HCE, CorrHist/ETC/log-LMR/cont_hist2, Lazy SMP default-off) + complete pure-Rust 6-piece TB: **64 W – 33 D – 3 L** (**80.5%**, **+246.3 Elo**, LLR +8.52). Note the pure-Rust 6-piece TB finished generating between the previous run and this one, so part of the delta is TB coverage (Cake WDL-only → pure WDL+DTC).
   - Head-to-head, upgrade bundle vs post-audit binary (identical complete pure-Rust TB, 100g @100ms, seed 42): **29 W – 46 D – 25 L** (**+13.9 Elo**, LLR +0.15 — positive but inconclusive at 100 games).
   - Lazy SMP, same binary `--threads 4` vs `--threads 1` (100g @100ms, seed 42): **36 W – 50 D – 14 L** (**+77.7 Elo**, LLR +1.90).
+- **NNUE generations** (SPRT rows in [BENCHMARKS.md](BENCHMARKS.md); `.pt` checkpoints and train logs live on beefyboi under `~/checkers/data/`, not in git):
+  - **Gen1 — DONE, current default (`nets/nnue.bin`, committed `bee9ccc`):** SHA256 `65e7f8a4288c2aaf07dc87db11540d7b95ce07aa5ad9431d8b83ac3f009df459`; 20 epochs on 5,008,419 HCE-teacher positions (beefyboi CPU, K=70, final val 0.002053); SPRT vs HCE **PASSED +113.0 Elo** (31W–30D–9L @70g, LLR +2.96).
+  - **Gen2 — datagen RUNNING (scrawnyboi tmux `nnue_gen2`), not yet trained:** Gen1 teacher (`--nnue nets/gen1.bin`), 5M positions @15k nodes, seed 2, started 2026-12-13 22:41 EST. Train on gen1+gen2 (λ=0.60) on beefyboi when done, then SPRT-gate vs Gen1.
+  - Unlogged artifacts (local `nets/`, gitignored, never gated): `gen1_local_epoch12.bin` (`4a064e9b…`, aborted local run killed at epoch 12 before moving training to beefyboi) and pipeline smoke nets (`smoke{,2,3}.bin`).
 
 ## Next Steps
 1. **Stage 1 graduation check:** Post-upgrade score vs SimpleCheckers is **80.5% / +246 Elo** — at the `>80%` / `+250 Elo` target boundary. Re-run `./tools/bench_simplech.sh` with a different seed (or 200 games) to confirm before moving to Stage 2/3 opponents.
