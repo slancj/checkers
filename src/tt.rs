@@ -226,6 +226,19 @@ impl TranspositionTable {
             });
         }
 
+        // Ask Linux for transparent huge pages on the (typically 256 MB) table:
+        // fewer TLB misses on random probes. Best-effort; ignored on failure.
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            let len = num_buckets * std::mem::size_of::<TTBucket>();
+            unsafe {
+                madvise(buckets.as_ptr() as *mut std::ffi::c_void, len, 14 /* MADV_HUGEPAGE */);
+            }
+        }
+
         Self {
             buckets,
             mask: num_buckets - 1,

@@ -45,9 +45,15 @@ class CheckersNNUE(nn.Module):
         self.out_w = nn.Parameter(torch.zeros(OUTPUT_BUCKETS, HIDDEN * 2))
         self.out_b = nn.Parameter(torch.zeros(OUTPUT_BUCKETS))
         self.out_opp = nn.Parameter(torch.zeros(OUTPUT_BUCKETS))
-        nn.init.kaiming_uniform_(self.ft.weight, a=0.0, nonlinearity="relu")
+        # Residual bucket initialization: per-bucket deltas start at zero so all
+        # four king buckets begin identically from the shared base; the shared
+        # layer carries the initial random features.
+        nn.init.zeros_(self.ft.weight)
         nn.init.zeros_(self.ft.bias)
         nn.init.kaiming_uniform_(self.ft_shared.weight, a=0.0, nonlinearity="relu")
+        # Tiny output noise so ft receives non-zero gradients from the first batch
+        # (out_w itself still starts near zero for a sane initial scale).
+        nn.init.uniform_(self.out_w, -0.01, 0.01)
 
     def forward(self, x_stm, x_opp, plane_stm, plane_opp, bucket, opp_sign):
         h_stm = torch.clamp(self.ft(x_stm) + self.ft_shared(plane_stm), 0.0, 1.0).square()
@@ -188,8 +194,8 @@ def main() -> None:
     if args.wdl_k is None:
         # Fit the sigmoid centipawn scale K on the validation split: the K whose
         # sigmoid(score/K) best matches the actual WDL outcomes in MSE.
-        vs = score_all[val_idx].numpy()
-        vw = wdl_all[val_idx].numpy()
+        vs = score_all[val_idx].numpy().astype(np.float64)
+        vw = wdl_all[val_idx].numpy().astype(np.float64)
         best_k, best_mse = 160.0, float("inf")
         for k in np.arange(20.0, 401.0, 5.0):
             pred = 1.0 / (1.0 + np.exp(-vs / k))

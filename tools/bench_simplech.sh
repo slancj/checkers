@@ -11,6 +11,7 @@ SIMPLECH_BIN="~/opponents/simplech_uci/simplech_uci"
 GAMES=100
 MOVETIME=100
 SEED=42
+CONCURRENCY=1
 SKIP_DEPLOY=0
 SKIP_TEST=0
 USE_SPRT=0
@@ -25,6 +26,7 @@ Options:
   --games <N>       Total games to play (default: $GAMES)
   --movetime <ms>   Milliseconds per move (default: $MOVETIME)
   --seed <N>        RNG seed for 3-move openings (default: $SEED)
+  --concurrency <N> Parallel engine pairs in sprt.py (default: $CONCURRENCY)
   --skip-deploy     Skip syncing/building on scrawnyboi
   --no-test         Skip cargo test during deploy
   --sprt            Enable early SPRT stopping (default: play all games)
@@ -44,6 +46,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --seed)
             SEED="$2"
+            shift 2
+            ;;
+        --concurrency)
+            CONCURRENCY="$2"
             shift 2
             ;;
         --skip-deploy)
@@ -94,7 +100,7 @@ if [[ ! -x $SIMPLECH_BIN ]]; then
 fi
 cd $REMOTE_DIR
 python3 -u tools/sprt.py ./target/release/checkers $SIMPLECH_BIN \
-    --games $GAMES --movetime $MOVETIME --seed $SEED $SPRT_FLAG
+    --games $GAMES --movetime $MOVETIME --seed $SEED --concurrency $CONCURRENCY $SPRT_FLAG
 EOF
 
 # Append the result to BENCHMARKS.md (auto-appended table at end of file)

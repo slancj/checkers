@@ -338,10 +338,13 @@ impl Engine {
     ) -> SearchResult {
         // Timer starts first: every microsecond of search setup counts against the budget.
         let start = Instant::now();
-        if self.tt.new_generation() {
-            // Generation wrapped and reused a stale generation number: forget any
-            // swindle-mode marking for it (entries age out via generation mismatch).
-            self.swindle_gens &= !(1u64 << self.tt.generation());
+        if self.tt.new_generation() && self.swindle_gens != 0 {
+            // Generation wrapped and reused a stale generation number: entries from
+            // the previous cycle bearing that generation could be mistaken for
+            // current ones, including swindle-mode entries. Bulletproof with a
+            // full clear (only reachable on wrap after a swindle search; ~never).
+            self.tt.clear();
+            self.swindle_gens = 0;
         }
         for w in &mut self.workers {
             w.decay();
@@ -585,6 +588,12 @@ fn run_iterative_deepening(
     for e in searcher.stack.iter_mut() {
         e.acc_valid = false;
     }
+    // Root stack entry must describe the root board: lazy eval_ply walks back to
+    // ply 0 and uses stack[0].board as the `old_board` for the first apply_move.
+    // Leaving it at EMPTY (Black, no kings) corrupts white-to-move roots and any
+    // root king move/capture.
+    searcher.stack[0].board = *board;
+    searcher.stack[0].acc_valid = true;
     if let Some(net) = searcher.net {
         searcher.acc_stack[0].refresh(net, board);
     }
@@ -2114,19 +2123,36 @@ mod tests {
             0,
         );
 
-        let mut board = Board::new();
+        // Start/resets include a White-to-move board with kings: stack[0].board
+        // defaults to EMPTY (Black, kings=0), which must not leak into apply_move.
+        let white_kings_board = Board {
+            black: mask_of(&[10, 14]),
+            white: mask_of(&[22, 23]),
+            kings: mask_of(&[10, 22]),
+            stm: Color::White,
+            halfmove_clock: 5,
+        };
+        let mut board = white_kings_board;
         s.acc_stack[0].refresh(&net, &board);
+        s.stack[0].board = board;
+        s.stack[0].acc_valid = true;
         let mut ply = 0usize;
         let mut rng = 0xABCD_EF01u64;
         for step in 0..300 {
             let moves = crate::movegen::generate_moves_search(&board);
             if moves.is_empty() || ply >= 40 {
-                board = Board::new();
+                board = if step % 2 == 0 {
+                    white_kings_board
+                } else {
+                    Board::new()
+                };
                 ply = 0;
                 s.acc_stack[0].refresh(&net, &board);
                 for e in s.stack.iter_mut() {
                     e.acc_valid = false;
                 }
+                s.stack[0].board = board;
+                s.stack[0].acc_valid = true;
                 continue;
             }
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -2141,6 +2167,67 @@ mod tests {
                 assert_eq!(lazy, fresh, "lazy accumulator drift at ply {ply}");
             }
         }
+    }
+
+    #[test]
+    fn iterative_deepening_initializes_root_stack_entry() {
+        // Regression test: run_iterative_deepening must set stack[0].board/acc_valid
+        // to the root board (White to move, kings present). With EMPTY defaults the
+        // lazy accumulator walk would apply the first move against a phantom
+        // Black/no-kings board and corrupt every deeper accumulator.
+        let mut net = Box::new(Network {
+            ft_weights: [[0; 256]; 512],
+            ft_biases: [0; 256],
+            out_weights: [[0; 512]; 8],
+            out_biases: [0; 8],
+            out_opp_weights: [0; 8],
+        });
+        for i in 0..512 {
+            for j in 0..256 {
+                net.ft_weights[i][j] = (((i * 31 + j * 17) % 11) as i32 - 5) as i16;
+            }
+        }
+        let board = Board {
+            black: mask_of(&[10, 14]),
+            white: mask_of(&[22, 23]),
+            kings: mask_of(&[10, 22]),
+            stm: Color::White,
+            halfmove_clock: 5,
+        };
+        let mut eng = Engine::new_no_tb(4);
+        let stop = AtomicBool::new(false);
+        let shared = AtomicU64::new(0);
+        let default_move = crate::movegen::generate_moves_search(&board).as_slice()[0];
+        let mut s = Searcher::new(
+            0,
+            &eng.tt,
+            &eng.tb,
+            &eng.egdb,
+            6,
+            255,
+            true,
+            0,
+            Some(&net),
+            u64::MAX,
+            None,
+            &mut eng.workers[0],
+            Instant::now() + Duration::from_millis(250),
+            &stop,
+            &shared,
+            vec![compute_hash(&board)],
+            0,
+        );
+        run_iterative_deepening(
+            &mut s,
+            &board,
+            compute_hash(&board),
+            compute_men_hash(&board),
+            default_move,
+            Instant::now(),
+            false,
+        );
+        assert!(s.stack[0].acc_valid);
+        assert_eq!(s.stack[0].board, board);
     }
 
     #[test]
