@@ -712,8 +712,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="time-row">
         <button class="time-btn" data-ms="100">0.1s</button>
         <button class="time-btn" data-ms="500">0.5s</button>
-        <button class="time-btn active" data-ms="1000">1.0s</button>
-        <button class="time-btn" data-ms="2000">2.0s</button>
+        <button class="time-btn" data-ms="1000">1.0s</button>
+        <button class="time-btn active" data-ms="2000">2.0s</button>
       </div>
     </div>
 
@@ -747,7 +747,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <script>
 let state = null;
 let flipped = false;
-let movetimeMs = 1000;
+let movetimeMs = 2000;
 let mode = "human_black";
 let botBusy = false;
 let paused = false;
